@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>Latest Filings</title>
+<entry>
+<title>4 - Acme Widgets Inc (0000012345) (Issuer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/12345/000001234526000077/0000012345-26-000077-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-05 &lt;b&gt;AccNo:&lt;/b&gt; 0000012345-26-000077 &lt;b&gt;Size:&lt;/b&gt; 6 KB</summary>
+<updated>2026-12-05T16:01:02-05:00</updated>
+<category scheme="https://www.sec.gov/" label="form type" term="4"/>
+<id>urn:tag:sec.gov,2008:accession-number=0000012345-26-000077</id>
+</entry>
+<entry>
+<title>4 - DOE JANE (0001999999) (Reporting)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/1999999/000001234526000077/0000012345-26-000077-index.htm"/>
+<summary type="html"> &lt;b&gt;Filed:&lt;/b&gt; 2026-12-05 &lt;b&gt;AccNo:&lt;/b&gt; 0000012345-26-000077</summary>
+<category scheme="https://www.sec.gov/" label="form type" term="4"/>
+</entry>
+<entry>
+<title>424B2 - Big Bank (0000070858) (Filer)</title>
+<link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/70858/000007085826000999/0000070858-26-000999-index.htm"/>
+<summary type="html">Filed: 2026-12-05</summary>
+<category scheme="https://www.sec.gov/" label="form type" term="424B2"/>
+</entry>
+</feed>

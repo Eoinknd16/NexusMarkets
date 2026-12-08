@@ -1,0 +1,56 @@
+"""Shared HTTP client with polite per-host pacing (SEC allows at most 10 requests a second)."""
+from __future__ import annotations
+
+import asyncio
+import time
+from urllib.parse import urlparse
+
+import httpx
+
+from .config import settings
+
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+_client: httpx.AsyncClient | None = None
+_last_hit: dict[str, float] = {}
+_locks: dict[str, asyncio.Lock] = {}
+MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15}
+
+
+def client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(30.0), follow_redirects=True)
+    return _client
+
+
+def _headers_for(host: str, extra: dict[str, str] | None) -> dict[str, str]:
+    h = {"Accept-Encoding": "gzip, deflate"}
+    if host.endswith("sec.gov"):
+        h["User-Agent"] = settings.sec_user_agent or "NexusMarkets set-SEC_USER_AGENT@example.com"
+    else:
+        h["User-Agent"] = BROWSER_UA
+    if extra:
+        h.update(extra)
+    return h
+
+
+async def get(url: str, headers: dict[str, str] | None = None, params: dict | None = None) -> httpx.Response:
+    host = urlparse(url).netloc
+    lock = _locks.setdefault(host, asyncio.Lock())
+    async with lock:
+        gap = MIN_GAP.get(host, 0)
+        wait = _last_hit.get(host, 0) + gap - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_hit[host] = time.monotonic()
+    r = await client().get(url, headers=_headers_for(host, headers), params=params)
+    r.raise_for_status()
+    return r
+
+
+async def close() -> None:
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
