@@ -92,11 +92,26 @@ def test_t212_rows():
 
 def test_scoring():
     today = dt.date.today().isoformat()
-    e = {"source": "insider", "side": "buy", "ticker": "ACME", "amount_high": 1_500_000,
+    e = {"source": "insider", "side": "buy", "ticker": "ACME", "amount_high": 1_500_000, "actor": "Jane Doe",
          "detail": {"role": "Chief Executive Officer, Director", "stake_increase_pct": 60}, "disclosed_on": today}
-    s, why = scoring.score(e, {"ACME": {"insider", "congress"}}, {"ACME": 3})
-    assert s == 100 or s > 90
+    s, why = scoring.score(e, {"ACME": {"insider", "congress"}}, {"ACME": {"n": 3, "execs": 1}})
+    assert s == 100
     assert any("congress" in w for w in why) and any("3 different insiders" in w for w in why)
+    assert all(w[0] in "+−" for w in why)  # every reason shows its points
+
+
+def test_scoring_abtc_like():
+    """Lone independent director, big buy, losing track record, sick company: should land well below 68."""
+    today = dt.date.today().isoformat()
+    e = {"source": "insider", "side": "buy", "ticker": "ABTC", "amount_high": 2_119_018, "actor": "Mateen Justin",
+         "detail": {"role": "Director", "independent_director": True, "stake_increase_pct": 40,
+                    "track_record": {"buys": 3, "avg_90d_pct": -25.0, "avg_excess_90d_pct": -30.0}},
+         "disclosed_on": today}
+    health = {"ABTC": {"net_income_ttm": -57e6, "from_peak_5y_pct": -95, "reverse_split_date": "2026-07-01", "price": 4.88}}
+    s, why = scoring.score(e, {}, {"ABTC": {"n": 1, "execs": 0}}, health)
+    assert s <= 20, (s, why)
+    old_style, _ = scoring.score(dict(e, detail={"role": "Director", "independent_director": True, "stake_increase_pct": 40}), {}, {})
+    assert old_style == 30 + 15 + 2 + 6
 
 
 def test_stooq():
