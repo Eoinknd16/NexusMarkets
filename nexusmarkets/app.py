@@ -217,16 +217,23 @@ def picks_settings_now() -> dict:
     every = picksmod.interval(d)
     last = json.loads(d.get_kv("picks_today") or "{}")
     return {"interval": every, "options": picksmod.LABELS, "last_built": last.get("built_at"),
-            "next_at": picksmod.next_run(dt.datetime.now(dt.timezone.utc), every, last)}
+            "next_at": picksmod.next_run(dt.datetime.now(dt.timezone.utc), every, last),
+            "style": picksmod.style(d), "styles": screenmod.STYLE_LABELS}
 
 
 class PicksSettingsIn(BaseModel):
-    interval: Literal["hourly", "4h", "daily", "weekly"]
+    interval: Literal["hourly", "4h", "daily", "weekly"] | None = None
+    style: Literal["swing", "growth", "quality"] | None = None
 
 
 @app.put("/api/picks/settings", dependencies=[Depends(auth)])
 async def set_picks_settings(p: PicksSettingsIn):
-    get_db().set_kv("picks_interval", p.interval)
+    d = get_db()
+    if p.interval:
+        d.set_kv("picks_interval", p.interval)
+    if p.style and p.style != picksmod.style(d):
+        d.set_kv("picks_style", p.style)
+        asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))  # rebuild for the new style
     return picks_settings_now()
 
 
