@@ -242,7 +242,8 @@ async def run(db, force: bool = False) -> list:
         return []
     now = dt.datetime.now(dt.timezone.utc)
     last = json.loads(db.get_kv("screen_json") or "{}")
-    if not force and (last.get("day") == now.date().isoformat() or (now.hour, now.minute) < (10, 30)):
+    done_today = last.get("day") == now.date().isoformat() and last.get("tops")  # old-format screens get redone
+    if not force and (done_today or (now.hour, now.minute) < (10, 30)):
         return []
     syms = {u["symbol"]: u for u in await universe(db)}
     for u in await broad_universe(db):
