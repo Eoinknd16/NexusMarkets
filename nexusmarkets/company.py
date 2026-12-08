@@ -114,8 +114,48 @@ def fundamentals(cf: dict) -> dict:
     debt = latest_instant(_facts(cf, DEBT, "USD"))
     out["cash"] = cash[1] if cash else None
     out["long_term_debt"] = debt[1] if debt else None
-    shares = latest_instant(cf.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", []))
+    share_rows = cf.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
+    shares = latest_instant(share_rows)
     out["shares_outstanding"] = shares[1] if shares else None
+    out["reverse_split_date"] = reverse_split(share_rows)
+    return out
+
+
+def reverse_split(rows: list[dict], within_days: int = 400) -> str | None:
+    """Share count falling by half or more between reports = a reverse split (companies rarely buy back half)."""
+    pts = sorted({r["end"]: r["val"] for r in rows if r.get("end") and r.get("val")}.items())
+    cutoff = (dt.date.today() - dt.timedelta(days=within_days)).isoformat()
+    for (d0, v0), (d1, v1) in zip(pts, pts[1:]):
+        if d1 >= cutoff and v1 <= v0 * 0.5:
+            return d1
+    return None
+
+
+async def health(db, sym: str) -> dict:
+    """Light company-health check used by the score (cached a day): losses, collapse from peak, reverse split, price."""
+    sym = sym.upper()
+    hit = db.cache_get(f"health:{sym}", 86400)
+    if hit is not None:
+        return hit
+    out: dict = {}
+    await _safe(names.ensure_loaded(db))
+    cik = names.index.cik.get(sym)
+    if cik and settings.sec_ready:
+        cf = await _safe(_sec_json(db, f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", f"facts:{cik}", 24 * 3600))
+        if cf:
+            f = fundamentals(cf)
+            out["net_income_ttm"] = f.get("net_income_ttm")
+            out["revenue_growth_yoy_pct"] = f.get("revenue_growth_yoy_pct")
+            out["reverse_split_date"] = f.get("reverse_split_date")
+    c = await market.chart(db, sym, "5y", live=False)
+    if c and len(c["series"]) >= 30:
+        closes = [v for _, v in c["series"]]
+        out["price"] = closes[-1]
+        out["from_peak_5y_pct"] = _r((closes[-1] / max(closes) - 1) * 100)
+        yr = closes[-252:]
+        out["from_high_1y_pct"] = _r((closes[-1] / max(yr) - 1) * 100)
+        out["change_3m_pct"] = _r((closes[-1] / closes[-63] - 1) * 100) if len(closes) > 63 else None
+    db.cache_put(f"health:{sym}", out)
     return out
 
 

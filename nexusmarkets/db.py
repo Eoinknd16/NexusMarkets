@@ -111,6 +111,10 @@ class Db:
         with self.lock, self.conn:
             self.conn.execute("UPDATE events SET score=?, reasons=? WHERE id=?", (score, json.dumps(reasons), event_id))
 
+    def set_detail(self, event_id: str, detail: dict) -> None:
+        with self.lock, self.conn:
+            self.conn.execute("UPDATE events SET detail=? WHERE id=?", (json.dumps(detail), event_id))
+
     def query(self, sql: str, args: tuple = ()) -> list[dict[str, Any]]:
         with self.lock:
             return [row_to_dict(r) if "detail" in r.keys() else dict(r) for r in self.conn.execute(sql, args).fetchall()]

@@ -105,6 +105,7 @@ def parse_form4(xml_text: str) -> dict | None:
         "issuer_cik": (issuer.findtext("issuerCik") or "").strip() if issuer is not None else "",
         "symbol": (issuer.findtext("issuerTradingSymbol") or "").strip().upper() if issuer is not None else "",
         "owner_name": (owner.findtext("reportingOwnerId/rptOwnerName") or "").strip() if owner is not None else "",
+        "owner_cik": (owner.findtext("reportingOwnerId/rptOwnerCik") or "").strip() if owner is not None else "",
         "roles": roles,
         "transactions": txs,
     }
@@ -140,13 +141,14 @@ def summarize(acc: str, form: dict, url: str, filed: str | None, include_sales: 
             detail={
                 "role": role, "roles": form["roles"], "shares": shares, "avg_price": avg,
                 "owned_after": owned_after, "stake_increase_pct": pct_more, "trades": len(txs),
-                "issuer_cik": form["issuer_cik"],
+                "issuer_cik": form["issuer_cik"], "owner_cik": form.get("owner_cik"),
+                "independent_director": bool(form["roles"]) and form["roles"] == ["Director"],
             },
         ))
     return out
 
 
-async def _form4_xml(cik: str, acc: str) -> str | None:
+async def form4_xml(cik: str, acc: str) -> str | None:
     base = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}"
     idx = (await net.get(f"{base}/index.json")).json()
     names = [i["name"] for i in idx.get("directory", {}).get("item", []) if i["name"].lower().endswith(".xml")]
@@ -183,7 +185,7 @@ async def collect(db) -> list[Event]:
         seen.add(f["accession"])
         seen_list.append(f["accession"])
         try:
-            xml_text = await _form4_xml(f["cik"], f["accession"])
+            xml_text = await form4_xml(f["cik"], f["accession"])
             form = parse_form4(xml_text) if xml_text else None
         except Exception as e:  # one bad filing shouldn't stop the rest
             log.debug("form4 %s: %s", f["accession"], e)

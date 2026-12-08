@@ -29,7 +29,18 @@ CREATE TABLE IF NOT EXISTS trades (
     note        TEXT,
     created_at  REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skips (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker      TEXT NOT NULL,
+    price       REAL,
+    decided_on  TEXT NOT NULL,
+    event_id    TEXT,
+    score       INTEGER,
+    note        TEXT,
+    created_at  REAL NOT NULL
+);
 """
+KINDS = ("real", "paper")
 
 SIGNALS = ("congress", "insider", "fund", "trump", "news", "own", "other")
 BENCH = "SPY"
@@ -38,24 +49,27 @@ BENCH = "SPY"
 def ensure(db) -> None:
     with db.lock, db.conn:
         db.conn.executescript(SCHEMA)
+        cols = [r[1] for r in db.conn.execute("PRAGMA table_info(trades)").fetchall()]
+        if "kind" not in cols:  # older databases: every earlier trade was logged as real
+            db.conn.execute("ALTER TABLE trades ADD COLUMN kind TEXT NOT NULL DEFAULT 'real'")
 
 
 def add(db, t: dict) -> int:
     with db.lock, db.conn:
         cur = db.conn.execute(
-            "INSERT INTO trades(ticker,side,qty,price,currency,fees,traded_on,signal,event_id,note,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO trades(ticker,side,qty,price,currency,fees,traded_on,signal,event_id,note,kind,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (t["ticker"].upper().strip(), t["side"], t["qty"], t["price"], t.get("currency"), t.get("fees") or 0,
-             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), time.time()))
+             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper", time.time()))
         return cur.lastrowid
 
 
 def update(db, trade_id: int, t: dict) -> bool:
     with db.lock, db.conn:
         cur = db.conn.execute(
-            "UPDATE trades SET ticker=?,side=?,qty=?,price=?,currency=?,fees=?,traded_on=?,signal=?,event_id=?,note=? WHERE id=?",
+            "UPDATE trades SET ticker=?,side=?,qty=?,price=?,currency=?,fees=?,traded_on=?,signal=?,event_id=?,note=?,kind=? WHERE id=?",
             (t["ticker"].upper().strip(), t["side"], t["qty"], t["price"], t.get("currency"), t.get("fees") or 0,
-             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), trade_id))
+             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper", trade_id))
         return cur.rowcount > 0
 
 
@@ -64,9 +78,54 @@ def delete(db, trade_id: int) -> bool:
         return db.conn.execute("DELETE FROM trades WHERE id=?", (trade_id,)).rowcount > 0
 
 
-def all_trades(db) -> list[dict]:
+def all_trades(db, kind: str | None = None) -> list[dict]:
     with db.lock:
-        return [dict(r) for r in db.conn.execute("SELECT * FROM trades ORDER BY traded_on, id").fetchall()]
+        if kind in KINDS:
+            rows = db.conn.execute("SELECT * FROM trades WHERE kind=? ORDER BY traded_on, id", (kind,)).fetchall()
+        else:
+            rows = db.conn.execute("SELECT * FROM trades ORDER BY traded_on, id").fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---- skips: stocks you looked at and decided against ------------------------------------------
+
+def add_skip(db, s: dict) -> int:
+    with db.lock, db.conn:
+        return db.conn.execute(
+            "INSERT INTO skips(ticker,price,decided_on,event_id,score,note,created_at) VALUES(?,?,?,?,?,?,?)",
+            (s["ticker"].upper().strip(), s.get("price"), s["decided_on"], s.get("event_id"), s.get("score"), s.get("note"), time.time()),
+        ).lastrowid
+
+
+def delete_skip(db, skip_id: int) -> bool:
+    with db.lock, db.conn:
+        return db.conn.execute("DELETE FROM skips WHERE id=?", (skip_id,)).rowcount > 0
+
+
+async def skips_report(db) -> dict:
+    with db.lock:
+        rows = [dict(r) for r in db.conn.execute("SELECT * FROM skips ORDER BY decided_on DESC, id DESC").fetchall()]
+    for r in rows:
+        c = await market.chart(db, r["ticker"], "5y", live=False)
+        start = market.close_on(c["series"], r["decided_on"]) if c else None
+        now = c["price"] if c else None
+        r["price_now"] = now
+        r["return_pct"] = round((now / start - 1) * 100, 2) if (now and start) else None
+        b = await _bench_return(db, r["decided_on"], None)
+        r["spy_pct"] = round(b, 2) if b is not None else None
+        r["days"] = _days(r["decided_on"], dt.date.today().isoformat())
+        ret = r["return_pct"]
+        if ret is None or r["days"] < 7:
+            r["verdict"] = "Too early to tell"
+        elif ret <= 0 or (b is not None and ret < b):
+            r["verdict"] = "Good skip: it did worse than the S&P 500"
+        elif ret >= 15:
+            r["verdict"] = "Missed out: up a lot since you skipped"
+        else:
+            r["verdict"] = "Beat the S&P 500 a little since you skipped"
+    judged = [r for r in rows if r["return_pct"] is not None and r["days"] >= 7]
+    good = sum(1 for r in judged if r["verdict"].startswith("Good"))
+    return {"skips": rows, "judged": len(judged), "good": good}
 
 
 # ---- matching ------------------------------------------------------------------------
@@ -76,12 +135,13 @@ def match_fifo(trades: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
     lots: dict[str, deque] = defaultdict(deque)
     closed, warnings = [], []
     for t in sorted(trades, key=lambda x: (x["traded_on"], x["id"])):
-        q = lots[t["ticker"]]
+        kind = t.get("kind") or "real"
+        q = lots[(kind, t["ticker"])]  # paper and real trades never cancel each other out
         if t["side"] == "buy":
             q.append({"trade_id": t["id"], "ticker": t["ticker"], "qty": t["qty"], "price": t["price"],
                       "opened": t["traded_on"], "signal": t["signal"], "event_id": t.get("event_id"),
                       "fee_per_unit": (t.get("fees") or 0) / t["qty"], "currency": t.get("currency"),
-                      "note": t.get("note")})
+                      "note": t.get("note"), "kind": kind})
             continue
         left = t["qty"]
         sell_fee_unit = (t.get("fees") or 0) / t["qty"]
@@ -94,14 +154,14 @@ def match_fifo(trades: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
                 "entry": lot["price"], "exit": t["price"], "opened": lot["opened"], "closed": t["traded_on"],
                 "days": _days(lot["opened"], t["traded_on"]), "return_pct": (t["price"] / lot["price"] - 1) * 100,
                 "pnl": pnl, "signal": lot["signal"], "event_id": lot["event_id"], "currency": lot["currency"],
-                "status": "closed",
+                "status": "closed", "kind": kind,
             })
             lot["qty"] -= take
             left -= take
             if lot["qty"] <= 1e-9:
                 q.popleft()
         if left > 1e-9:
-            warnings.append(f"Sold {left:g} more {t['ticker']} on {t['traded_on']} than the journal shows you holding. "
+            warnings.append(f"Sold {left:g} more {t['ticker']} ({kind}) on {t['traded_on']} than the journal shows you holding. "
                             "Add the earlier buy so the numbers line up.")
     open_lots = [dict(l, status="open") for q in lots.values() for l in q if l["qty"] > 1e-9]
     return closed, open_lots, warnings
@@ -127,8 +187,8 @@ async def _bench_return(db, start: str, end: str | None) -> float | None:
     return (b / a - 1) * 100
 
 
-async def report(db) -> dict[str, Any]:
-    trades = all_trades(db)
+async def report(db, kind: str | None = None) -> dict[str, Any]:
+    trades = all_trades(db, kind)
     closed, open_lots, warnings = match_fifo(trades)
     today = dt.date.today().isoformat()
 
@@ -170,6 +230,7 @@ async def report(db) -> dict[str, Any]:
     priced = [p for p in positions if p.get("return_pct") is not None]
     overall = _stats(priced) if priced else None
     return {
+        "kind": kind or "all",
         "trades": trades, "closed": closed, "open": open_lots, "warnings": warnings,
         "overall": overall, "by_signal": by_signal,
         "insights": insights(positions, by_signal, db.get_kv("signal_stats_json")),

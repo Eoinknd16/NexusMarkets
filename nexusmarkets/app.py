@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, journal, net, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
         tasks.append(loop("trump", trump.collect, settings.every_trump, 60))
     tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
+    tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
     for t in running:
@@ -185,6 +186,18 @@ async def company(symbol: str):
     return await companymod.company(get_db(), symbol)
 
 
+@app.get("/api/review/{symbol}", dependencies=[Depends(auth)])
+async def review(symbol: str):
+    return await reviewmod.review(get_db(), symbol)
+
+
+@app.get("/api/search", dependencies=[Depends(auth)])
+async def search(q: str):
+    from . import names
+    await names.ensure_loaded(get_db())
+    return {"results": reviewmod.search(q)}
+
+
 @app.get("/api/quotes", dependencies=[Depends(auth)])
 async def quotes(symbols: str = "", holdings: bool = False):
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
@@ -205,7 +218,7 @@ async def signal_stats():
 @app.post("/api/refresh/{job}", dependencies=[Depends(auth)])
 async def refresh(job: str):
     jobs = {"congress": congress.collect, "insiders": insiders.collect, "funds": funds.collect,
-            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run}
+            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run, "enrich": enrichmod.run}
     if job not in jobs:
         raise HTTPException(404, "Unknown job")
     await run_job(job, jobs[job])
@@ -225,6 +238,7 @@ class TradeIn(BaseModel):
     signal: Literal["congress", "insider", "fund", "trump", "news", "own", "other"] = "own"
     event_id: str | None = None
     note: str | None = Field(default=None, max_length=2000)
+    kind: Literal["paper", "real"] = "paper"
 
     def as_dict(self) -> dict:
         d = self.model_dump()
@@ -233,8 +247,8 @@ class TradeIn(BaseModel):
 
 
 @app.get("/api/journal/trades", dependencies=[Depends(auth)])
-async def list_trades():
-    return {"trades": journal.all_trades(get_db())}
+async def list_trades(kind: str | None = None):
+    return {"trades": journal.all_trades(get_db(), kind)}
 
 
 @app.post("/api/journal/trades", dependencies=[Depends(auth)])
@@ -257,5 +271,33 @@ async def delete_trade(trade_id: int):
 
 
 @app.get("/api/journal/report", dependencies=[Depends(auth)])
-async def journal_report():
-    return await journal.report(get_db())
+async def journal_report(kind: str | None = None):
+    return await journal.report(get_db(), kind if kind in journal.KINDS else None)
+
+
+class SkipIn(BaseModel):
+    ticker: str = Field(min_length=1, max_length=12)
+    price: float | None = None
+    decided_on: dt.date = Field(default_factory=dt.date.today)
+    event_id: str | None = None
+    score: int | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+
+@app.post("/api/journal/skips", dependencies=[Depends(auth)])
+async def add_skip(s: SkipIn):
+    d = s.model_dump()
+    d["decided_on"] = s.decided_on.isoformat()
+    return {"id": journal.add_skip(get_db(), d)}
+
+
+@app.delete("/api/journal/skips/{skip_id}", dependencies=[Depends(auth)])
+async def delete_skip(skip_id: int):
+    if not journal.delete_skip(get_db(), skip_id):
+        raise HTTPException(404, "No such skip")
+    return {"ok": True}
+
+
+@app.get("/api/journal/skips", dependencies=[Depends(auth)])
+async def skips():
+    return await journal.skips_report(get_db())
