@@ -14,7 +14,7 @@ BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 _client: httpx.AsyncClient | None = None
 _last_hit: dict[str, float] = {}
 _locks: dict[str, asyncio.Lock] = {}
-MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 0.3, "api.nasdaq.com": 0.5, "api.tiingo.com": 0.3}
+MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 1.05, "api.nasdaq.com": 0.5, "api.tiingo.com": 0.3}
 
 
 def client() -> httpx.AsyncClient:

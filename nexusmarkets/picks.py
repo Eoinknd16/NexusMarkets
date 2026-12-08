@@ -17,7 +17,7 @@ import json
 import logging
 import time
 
-from . import company, review
+from . import company, review, screen
 from .sources import market
 
 log = logging.getLogger(__name__)
@@ -70,9 +70,14 @@ def passes(rv: dict, c: dict) -> tuple[bool, str]:
 async def build(db, day: str | None = None) -> dict:
     day = day or dt.date.today().isoformat()
     since = (dt.date.today() - dt.timedelta(days=30)).isoformat()
-    cands = [r["ticker"] for r in db.query(
+    from_signals = [r["ticker"] for r in db.query(
         "SELECT ticker, MAX(score) AS s FROM events WHERE ticker IS NOT NULL AND side IN ('buy','new','add') "
-        "AND COALESCE(disclosed_on, traded_on, '') >= ? GROUP BY ticker ORDER BY s DESC LIMIT 30", (since,))]
+        "AND COALESCE(disclosed_on, traded_on, '') >= ? GROUP BY ticker ORDER BY s DESC LIMIT 20", (since,))]
+    from_screen = [r["ticker"] for r in screen.top(db, 25)]
+    origin = {t: "signal" for t in from_signals}
+    for t in from_screen:
+        origin[t] = "both" if t in origin else "screen"
+    cands = list(dict.fromkeys(from_signals + from_screen))
     chosen, rejected = [], []
     for sym in cands:
         try:
@@ -83,7 +88,7 @@ async def build(db, day: str | None = None) -> dict:
             continue
         ok, why = passes(rv, c)
         if ok:
-            chosen.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"],
+            chosen.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"], "origin": origin.get(sym),
                            "price": (c.get("quote") or {}).get("price"),
                            "reasons": [w for w in rv["breakdown"] if not w.startswith("+40")][:6]})
         else:
@@ -95,7 +100,8 @@ async def build(db, day: str | None = None) -> dict:
             # One row per stock per day: the first time it's picked is the price its track record is judged from.
             db.conn.execute("INSERT OR IGNORE INTO picks(day,ticker,rank,score,price,verdict,reasons) VALUES(?,?,?,?,?,?,?)",
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
-    out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time()}
+    out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time(),
+           "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals)}
     db.set_kv("picks_today", json.dumps(out))
     log.info("picks %s: %d of %d", day, len(chosen), len(cands))
     return out

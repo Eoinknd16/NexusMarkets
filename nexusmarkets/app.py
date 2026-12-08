@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -75,6 +75,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
+    tasks.append(loop("screen", screenmod.run, 15, 7 * 60))
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
@@ -225,9 +226,17 @@ async def set_picks_settings(p: PicksSettingsIn):
     return picks_settings_now()
 
 
+@app.get("/api/screen", dependencies=[Depends(auth)])
+async def screen_results():
+    raw = get_db().get_kv("screen_json")
+    return json.loads(raw) if raw else {"day": None, "top": [], "pending": True}
+
+
 @app.get("/api/quotes", dependencies=[Depends(auth)])
 async def quotes(symbols: str = "", holdings: bool = False):
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if syms:
+        get_db().set_kv("watchlist", ",".join(syms))  # the market-wide screen includes your watchlist
     if holdings:
         _, open_lots, _ = journal.match_fifo(journal.all_trades(get_db()))
         for lot in open_lots:
@@ -245,7 +254,8 @@ async def signal_stats():
 @app.post("/api/refresh/{job}", dependencies=[Depends(auth)])
 async def refresh(job: str):
     jobs = {"congress": congress.collect, "insiders": insiders.collect, "funds": funds.collect,
-            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run, "enrich": enrichmod.run, "picks": picksmod.build}
+            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run, "enrich": enrichmod.run, "picks": picksmod.build,
+            "screen": lambda d: screenmod.run(d, force=True)}
     if job not in jobs:
         raise HTTPException(404, "Unknown job")
     await run_job(job, jobs[job])
