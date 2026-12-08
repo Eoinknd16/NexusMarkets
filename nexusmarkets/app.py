@@ -1,0 +1,205 @@
+"""NexusMarkets server: collects signals on a schedule and serves them to the Nexus app."""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from . import journal, net, scoring, signals
+from .config import settings
+from .db import Db
+from .sources import congress, funds, insiders, market, t212, trump
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("nexusmarkets")
+
+db: Db | None = None
+status: dict[str, dict] = {}
+
+
+def get_db() -> Db:
+    assert db is not None
+    return db
+
+
+async def run_job(name: str, fn) -> None:
+    started = time.time()
+    try:
+        result = await fn(get_db())
+        new = []
+        if isinstance(result, list):
+            new = get_db().upsert_events(result)
+            if new:
+                scoring.rescore_all(get_db())
+        status[name] = {"ok": True, "at": started, "new": len(new), "took_s": round(time.time() - started, 1)}
+    except Exception as e:
+        log.exception("%s failed", name)
+        status[name] = {"ok": False, "at": started, "error": str(e)[:300]}
+
+
+async def loop(name: str, fn, minutes: int, delay: float = 0) -> None:
+    await asyncio.sleep(delay)
+    while True:
+        await run_job(name, fn)
+        await asyncio.sleep(max(1, minutes) * 60)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db
+    db = Db(settings.db_path)
+    journal.ensure(db)
+    if not settings.api_token:
+        log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
+    tasks = []
+    if settings.enable_congress:
+        tasks.append(loop("congress", congress.collect, settings.congress_interval(), 2))
+    if settings.enable_insiders:
+        tasks.append(loop("insiders", insiders.collect, settings.every_insiders, 10))
+    if settings.enable_funds:
+        tasks.append(loop("funds", funds.collect, settings.every_funds, 30))
+    if settings.enable_trump:
+        tasks.append(loop("trump", trump.collect, settings.every_trump, 60))
+    tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
+    tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
+    running = [asyncio.create_task(t) for t in tasks]
+    yield
+    for t in running:
+        t.cancel()
+    await net.close()
+
+
+app = FastAPI(title="NexusMarkets", lifespan=lifespan)
+
+
+def auth(authorization: str | None = Header(default=None)) -> None:
+    if settings.api_token and authorization != f"Bearer {settings.api_token}":
+        raise HTTPException(401, "Bad or missing token")
+
+
+async def enrich(items: list[dict], perf: bool = True) -> list[dict]:
+    d = get_db()
+
+    async def one(e: dict) -> dict:
+        e["t212"] = t212.availability(d, e.get("ticker"))
+        if perf and e.get("ticker"):
+            e["since_disclosed"] = await market.performance_since(d, e["ticker"], e.get("disclosed_on") or e.get("traded_on"))
+        return e
+    return list(await asyncio.gather(*(one(e) for e in items)))
+
+
+# ---- feed ------------------------------------------------------------------------------
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "jobs": status, "sec_ready": settings.sec_ready, "t212": bool(settings.t212_key),
+            "bargo_key": bool(settings.bargo_key), "credit": congress.ATTRIBUTION}
+
+
+@app.get("/api/feed", dependencies=[Depends(auth)])
+async def feed(limit: int = Query(40, le=200), source: str | None = None, min_score: int = 0,
+               since: float | None = None, ticker: str | None = None, perf: bool = True):
+    items = get_db().feed(limit, source, min_score, since, ticker)
+    return {"items": await enrich(items, perf and limit <= 60), "credit": congress.ATTRIBUTION, "now": time.time()}
+
+
+@app.get("/api/summary", dependencies=[Depends(auth)])
+async def summary(days: int = 7, top: int = 5):
+    d = get_db()
+    cutoff = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    rows = d.query("SELECT * FROM events WHERE COALESCE(disclosed_on, traded_on, '') >= ? ORDER BY score DESC, created_at DESC LIMIT ?",
+                   (cutoff, top))
+    counts = {r["source"]: r["n"] for r in d.query(
+        "SELECT source, COUNT(*) AS n FROM events WHERE COALESCE(disclosed_on, traded_on, '') >= ? GROUP BY source", (cutoff,))}
+    hot = d.query(
+        "SELECT ticker, COUNT(DISTINCT source) AS sources, COUNT(*) AS n, MAX(score) AS top FROM events "
+        "WHERE ticker IS NOT NULL AND side IN ('buy','new','add') AND COALESCE(disclosed_on, traded_on, '') >= ? "
+        "GROUP BY ticker ORDER BY sources DESC, n DESC, top DESC LIMIT 6",
+        ((dt.date.today() - dt.timedelta(days=30)).isoformat(),))
+    return {"top": await enrich(rows), "counts": counts, "hot": hot, "credit": congress.ATTRIBUTION, "now": time.time()}
+
+
+@app.get("/api/ticker/{symbol}", dependencies=[Depends(auth)])
+async def ticker(symbol: str):
+    d, sym = get_db(), symbol.upper()
+    c = await market.chart(d, sym, "1y")
+    return {
+        "symbol": sym,
+        "quote": {k: c[k] for k in ("price", "prev_close", "currency", "name")} if c else None,
+        "series": c["series"][-260:] if c else [],
+        "events": await enrich(d.feed(100, ticker=sym), perf=True),
+        "news": await market.news(d, sym),
+        "t212": t212.availability(d, sym),
+    }
+
+
+@app.get("/api/signals/stats", dependencies=[Depends(auth)])
+async def signal_stats():
+    raw = get_db().get_kv("signal_stats_json")
+    return json.loads(raw) if raw else {"pending": True, "note": "Worked out twice a day; check back later."}
+
+
+@app.post("/api/refresh/{job}", dependencies=[Depends(auth)])
+async def refresh(job: str):
+    jobs = {"congress": congress.collect, "insiders": insiders.collect, "funds": funds.collect,
+            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run}
+    if job not in jobs:
+        raise HTTPException(404, "Unknown job")
+    await run_job(job, jobs[job])
+    return status[job]
+
+
+# ---- journal ---------------------------------------------------------------------------
+
+class TradeIn(BaseModel):
+    ticker: str = Field(min_length=1, max_length=12)
+    side: Literal["buy", "sell"]
+    qty: float = Field(gt=0)
+    price: float = Field(gt=0)
+    currency: str | None = None
+    fees: float = 0
+    traded_on: dt.date
+    signal: Literal["congress", "insider", "fund", "trump", "news", "own", "other"] = "own"
+    event_id: str | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+    def as_dict(self) -> dict:
+        d = self.model_dump()
+        d["traded_on"] = self.traded_on.isoformat()
+        return d
+
+
+@app.get("/api/journal/trades", dependencies=[Depends(auth)])
+async def list_trades():
+    return {"trades": journal.all_trades(get_db())}
+
+
+@app.post("/api/journal/trades", dependencies=[Depends(auth)])
+async def add_trade(t: TradeIn):
+    return {"id": journal.add(get_db(), t.as_dict())}
+
+
+@app.put("/api/journal/trades/{trade_id}", dependencies=[Depends(auth)])
+async def edit_trade(trade_id: int, t: TradeIn):
+    if not journal.update(get_db(), trade_id, t.as_dict()):
+        raise HTTPException(404, "No such trade")
+    return {"ok": True}
+
+
+@app.delete("/api/journal/trades/{trade_id}", dependencies=[Depends(auth)])
+async def delete_trade(trade_id: int):
+    if not journal.delete(get_db(), trade_id):
+        raise HTTPException(404, "No such trade")
+    return {"ok": True}
+
+
+@app.get("/api/journal/report", dependencies=[Depends(auth)])
+async def journal_report():
+    return await journal.report(get_db())

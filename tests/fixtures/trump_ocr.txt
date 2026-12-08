@@ -1,0 +1,8 @@
+Donald J Trump                                    Page 3 of 21
+Transactions
+#  Description                                    Type        Date        Notification Received Over 30 Days Ago   Amount
+28 LOWER AL GAS DIST GAS GAS DIST PJ 2 REV 8/E 4.00 % Duo Doc 1, 2050 Purchase 1/30/2025 Yes $50.001 -$100.000
+29 NVIDIA CORPORATION                             Purchase    2/14/2026   Yes   $1,000,001 - $5,000,000
+30 NVIDIA CORPORATION                             Purchase    2/20/2026   Yos   $250 001 -$500 000
+31 Apple Inc                                      Sale (partial)  3/2/2026  Yes  $100,001 • $250,000
+32 Tesla Inc                                      Sale        3/5/2026    No    $50,001 - $100,000

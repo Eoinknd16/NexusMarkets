@@ -1,0 +1,99 @@
+import datetime as dt
+import json
+from pathlib import Path
+
+from nexusmarkets import names, scoring
+from nexusmarkets.sources import congress, funds, insiders, market, t212, trump
+
+F = Path(__file__).parent / "fixtures"
+
+
+def load_names():
+    names.index = names.NameIndex()
+    names.index.load(json.loads((F / "company_tickers.json").read_text()))
+
+
+def test_congress_row():
+    row = {"member": "Nancy Pelosi", "member_slug": "nancy-pelosi", "chamber": "House", "state": "CA",
+           "ticker": "nvda", "asset": "NVIDIA Corporation - Call Options", "type": "Purchase",
+           "amount_range": "$1,000,001 - $5,000,000", "transaction_date": "2026-11-20",
+           "disclosure_date": "2026-11-27", "filing_portal": "https://disclosures-clerk.house.gov/x"}
+    e = congress.to_event(row)
+    assert e.ticker == "NVDA" and e.side == "buy"
+    assert (e.amount_low, e.amount_high) == (1_000_001, 5_000_000)
+    assert e.detail["days_to_disclose"] == 7 and e.detail["is_option"]
+    assert congress.to_event(row).id == e.id  # stable id = no duplicates
+    assert congress.parse_amount("Over $50,000,000") == (50_000_000, None)
+    assert congress.normalize_side("Sale (Partial)") == "sell"
+
+
+def test_insider_feed_and_form4():
+    filings = insiders.parse_feed((F / "feed.atom").read_text())
+    assert len(filings) == 1  # duplicate entry and the 424B2 are dropped
+    assert filings[0]["accession"] == "000001234526000077" and filings[0]["filed"] == "2026-12-05"
+    form = insiders.parse_form4((F / "form4.xml").read_text())
+    assert form["symbol"] == "ACME" and "Chief Executive Officer" in form["roles"]
+    evs = insiders.summarize("acc", form, "u", "2026-12-05", min_value=100_000)
+    assert len(evs) == 1
+    e = evs[0]
+    assert e.side == "buy" and e.amount_high == 20000 * 25.5 + 10000 * 26
+    assert e.detail["stake_increase_pct"] == 60.0  # 30k bought on top of 50k
+    assert insiders.summarize("acc", form, "u", None, min_value=10_000_000) == []
+    assert insiders.parse_form4("<notit/>") is None
+
+
+def test_13f_diff():
+    load_names()
+    cur = funds.parse_infotable((F / "info_cur.xml").read_text())
+    prev = funds.parse_infotable((F / "info_prev.xml").read_text())
+    evs = {e.ticker or e.asset: e for e in funds.diff("Berkshire", "1067983", cur, prev,
+                                                       {"accession": "a", "filed": "2026-11-14", "period": "2026-09-30"}, "u")}
+    assert evs["GOOGL"].side == "new"
+    assert evs["CVX"].side == "exit"
+    assert evs["AAPL"].side == "trim"
+    assert "BAC" not in evs  # +2.6% shares: not a real change
+    assert "TINY CO" not in evs  # crumb
+
+
+def test_trump():
+    load_names()
+    docs = trump.trump_docs(json.loads((F / "oge.json").read_text()))
+    assert len(docs) == 2
+    assert docs[0]["url"].startswith("https://extapps2.oge.gov/201/Presiden.nsf/")
+    rows = trump.parse_rows((F / "trump_ocr.txt").read_text())
+    evs = {(e.ticker, e.side): e for e in trump.to_events(docs[0], rows)}
+    assert ("NVDA", "buy") in evs and evs[("NVDA", "buy")].detail["trades"] == 2
+    assert evs[("NVDA", "buy")].amount_low == 1_000_001 + 250_001
+    assert ("AAPL", "sell") in evs and ("TSLA", "sell") in evs
+    assert not any("GAS" in (e.asset or "") for e in evs.values())  # bond skipped
+
+
+def test_names():
+    load_names()
+    assert names.index.match("APPLE INC") == "AAPL"
+    assert names.index.match("Alphabet Inc. Class A") == "GOOGL"
+    assert names.index.match("Something Unknown Ltd") is None
+
+
+def test_chart_and_perf():
+    payload = {"chart": {"result": [{"meta": {"regularMarketPrice": 110, "currency": "USD"},
+                                     "timestamp": [1764547200, 1764633600, 1764720000],
+                                     "indicators": {"quote": [{"close": [100, None, 105]}]}}]}}
+    c = market.parse_chart(payload)
+    assert c["price"] == 110 and len(c["series"]) == 2
+    assert market.close_on(c["series"], "2025-12-02") == 105
+
+
+def test_t212_rows():
+    rows = t212.to_rows([{"ticker": "AAPL_US_EQ", "shortName": "AAPL", "type": "STOCK", "currencyCode": "USD"},
+                         {"ticker": "EURUSD", "shortName": "EURUSD", "type": "FOREX"}])
+    assert rows == [{"symbol": "AAPL", "ticker": "AAPL_US_EQ", "name": None, "isin": None, "currency": "USD", "type": "STOCK"}]
+
+
+def test_scoring():
+    today = dt.date.today().isoformat()
+    e = {"source": "insider", "side": "buy", "ticker": "ACME", "amount_high": 1_500_000,
+         "detail": {"role": "Chief Executive Officer, Director", "stake_increase_pct": 60}, "disclosed_on": today}
+    s, why = scoring.score(e, {"ACME": {"insider", "congress"}}, {"ACME": 3})
+    assert s == 100 or s > 90
+    assert any("congress" in w for w in why) and any("3 different insiders" in w for w in why)

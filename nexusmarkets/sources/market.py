@@ -1,0 +1,118 @@
+"""Prices and headlines. Yahoo Finance's public chart and RSS endpoints (no key);
+Finnhub company news too if FINNHUB_API_KEY is set."""
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+
+from .. import net
+from ..config import settings
+
+log = logging.getLogger(__name__)
+
+
+def yahoo_symbol(sym: str) -> str:
+    return sym.upper().replace(".", "-")
+
+
+def parse_chart(payload: dict) -> dict | None:
+    res = (payload.get("chart", {}).get("result") or [None])[0]
+    if not res:
+        return None
+    ts = res.get("timestamp") or []
+    closes = ((res.get("indicators", {}).get("quote") or [{}])[0].get("close")) or []
+    series = [(dt.datetime.fromtimestamp(t, dt.timezone.utc).date().isoformat(), c) for t, c in zip(ts, closes) if c is not None]
+    meta = res.get("meta", {})
+    return {
+        "price": meta.get("regularMarketPrice") or (series[-1][1] if series else None),
+        "prev_close": meta.get("chartPreviousClose") or meta.get("previousClose"),
+        "currency": meta.get("currency"),
+        "name": meta.get("longName") or meta.get("shortName"),
+        "series": series,
+    }
+
+
+def close_on(series: list[tuple[str, float]], day: str | None) -> float | None:
+    """Closing price on `day`, or the next trading day after it."""
+    if not day or not series:
+        return None
+    for d, c in series:
+        if d >= day:
+            return c
+    return None
+
+
+async def chart(db, sym: str, rng: str = "2y", max_age: float = 30 * 60) -> dict | None:
+    key = f"chart:{sym}:{rng}"
+    hit = db.cache_get(key, max_age)
+    if hit is not None:
+        return hit or None
+    try:
+        r = await net.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol(sym)}",
+                          params={"range": rng, "interval": "1d"})
+        data = parse_chart(r.json())
+    except Exception as e:
+        log.debug("chart %s: %s", sym, e)
+        data = None
+    db.cache_put(key, data or {})
+    return data
+
+
+def parse_rss(xml_text: str, limit: int = 8) -> list[dict]:
+    root = ET.fromstring(xml_text)
+    out = []
+    for item in root.iter("item"):
+        when = item.findtext("pubDate")
+        try:
+            when = parsedate_to_datetime(when).isoformat() if when else None
+        except (TypeError, ValueError):
+            pass
+        out.append({"title": (item.findtext("title") or "").strip(), "url": item.findtext("link"),
+                    "published": when, "source": "Yahoo Finance"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def news(db, sym: str) -> list[dict]:
+    key = f"news:{sym}"
+    hit = db.cache_get(key, 20 * 60)
+    if hit is not None:
+        return hit
+    items: list[dict] = []
+    try:
+        r = await net.get("https://feeds.finance.yahoo.com/rss/2.0/headline",
+                          params={"s": yahoo_symbol(sym), "region": "US", "lang": "en-US"})
+        items = parse_rss(r.text)
+    except Exception as e:
+        log.debug("rss %s: %s", sym, e)
+    if settings.finnhub_key and len(items) < 5:
+        try:
+            today = dt.date.today()
+            r = await net.get("https://finnhub.io/api/v1/company-news", params={
+                "symbol": sym.upper(), "from": (today - dt.timedelta(days=10)).isoformat(),
+                "to": today.isoformat(), "token": settings.finnhub_key})
+            for n in r.json()[:8]:
+                items.append({"title": n.get("headline"), "url": n.get("url"), "source": n.get("source"),
+                              "published": dt.datetime.fromtimestamp(n.get("datetime", 0), dt.timezone.utc).isoformat()})
+        except Exception as e:
+            log.debug("finnhub %s: %s", sym, e)
+    db.cache_put(key, items)
+    return items
+
+
+async def performance_since(db, sym: str | None, day: str | None) -> dict | None:
+    """% move from the close on `day` to now."""
+    if not sym or not day:
+        return None
+    c = await chart(db, sym)
+    if not c:
+        return None
+    start = close_on(c["series"], day)
+    now = c["price"]
+    if not start or not now:
+        return None
+    return {"from_price": round(start, 4), "price": round(now, 4), "change_pct": round((now / start - 1) * 100, 2),
+            "currency": c.get("currency")}
