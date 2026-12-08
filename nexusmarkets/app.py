@@ -12,7 +12,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import journal, net, scoring, signals
+from . import company as companymod, journal, net, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -129,15 +129,36 @@ async def summary(days: int = 7, top: int = 5):
 @app.get("/api/ticker/{symbol}", dependencies=[Depends(auth)])
 async def ticker(symbol: str):
     d, sym = get_db(), symbol.upper()
-    c = await market.chart(d, sym, "1y")
+    c = await market.chart(d, sym, "5y")
+    quote = None
+    if c:
+        series = c["series"]
+        prev = series[-2][1] if len(series) >= 2 else c.get("prev_close")
+        quote = {"price": c.get("price"), "prev_close": prev, "currency": c.get("currency"), "name": c.get("name")}
     return {
         "symbol": sym,
-        "quote": {k: c[k] for k in ("price", "prev_close", "currency", "name")} if c else None,
-        "series": c["series"][-260:] if c else [],
+        "quote": quote,
+        "series": c["series"] if c else [],   # up to 5 years of daily closes; the app picks the range
         "events": await enrich(d.feed(100, ticker=sym), perf=True),
         "news": await market.news(d, sym),
         "t212": t212.availability(d, sym),
     }
+
+
+@app.get("/api/company/{symbol}", dependencies=[Depends(auth)])
+async def company(symbol: str):
+    return await companymod.company(get_db(), symbol)
+
+
+@app.get("/api/quotes", dependencies=[Depends(auth)])
+async def quotes(symbols: str = "", holdings: bool = False):
+    syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if holdings:
+        _, open_lots, _ = journal.match_fifo(journal.all_trades(get_db()))
+        for lot in open_lots:
+            if lot["ticker"] not in syms:
+                syms.append(lot["ticker"])
+    return {"quotes": await companymod.quotes(get_db(), syms)}
 
 
 @app.get("/api/signals/stats", dependencies=[Depends(auth)])
