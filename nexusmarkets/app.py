@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -62,6 +62,7 @@ async def lifespan(app: FastAPI):
     journal.ensure(db)
     picksmod.ensure(db)
     watchmod.ensure(db)
+    portfoliomod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -78,6 +79,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
     tasks.append(loop("screen", screenmod.run, 15, 7 * 60))
     tasks.append(loop("watch", watchmod.run, 30, 3 * 60))
+    tasks.append(loop("portfolio", portfoliomod.daily, 60, 9 * 60))
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
@@ -226,6 +228,23 @@ class PicksSettingsIn(BaseModel):
 async def set_picks_settings(p: PicksSettingsIn):
     get_db().set_kv("picks_interval", p.interval)
     return picks_settings_now()
+
+
+@app.get("/api/portfolio", dependencies=[Depends(auth)])
+async def portfolio(kind: Literal["paper", "real"] = "paper"):
+    d = get_db()
+    return await (portfoliomod.real(d) if kind == "real" else portfoliomod.paper(d))
+
+
+class PaperSettingsIn(BaseModel):
+    start_cash: float = Field(gt=0, le=100_000_000)
+    currency: Literal["EUR", "USD", "GBP"] = "EUR"
+
+
+@app.put("/api/portfolio/paper", dependencies=[Depends(auth)])
+async def set_paper(p: PaperSettingsIn):
+    portfoliomod.set_paper_settings(get_db(), p.start_cash, p.currency)
+    return await portfoliomod.paper(get_db())
 
 
 class WatchIn(BaseModel):
