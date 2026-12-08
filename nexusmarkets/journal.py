@@ -167,7 +167,8 @@ async def report(db) -> dict[str, Any]:
         ps = [p for p in positions if p["signal"] == sig and p.get("return_pct") is not None]
         if ps:
             by_signal[sig] = _stats(ps)
-    overall = _stats([p for p in positions if p.get("return_pct") is not None]) if positions else None
+    priced = [p for p in positions if p.get("return_pct") is not None]
+    overall = _stats(priced) if priced else None
     return {
         "trades": trades, "closed": closed, "open": open_lots, "warnings": warnings,
         "overall": overall, "by_signal": by_signal,
@@ -177,6 +178,9 @@ async def report(db) -> dict[str, Any]:
 
 
 def _stats(ps: list[dict]) -> dict[str, Any]:
+    ps = [p for p in ps if p.get("return_pct") is not None]
+    if not ps:
+        return {}
     rets = [p["return_pct"] for p in ps]
     closed = [p for p in ps if p["status"] == "closed"]
     vs = [p["vs_spy_pct"] for p in ps if p.get("vs_spy_pct") is not None]

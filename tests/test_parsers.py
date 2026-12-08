@@ -97,3 +97,11 @@ def test_scoring():
     s, why = scoring.score(e, {"ACME": {"insider", "congress"}}, {"ACME": 3})
     assert s == 100 or s > 90
     assert any("congress" in w for w in why) and any("3 different insiders" in w for w in why)
+
+
+def test_stooq():
+    today = dt.date.today()
+    rows = "\n".join(f"{(today - dt.timedelta(days=d)).isoformat()},1,2,0.5,{100 + 10 - d},1000" for d in range(10, -1, -1))
+    c = market.parse_stooq("Date,Open,High,Low,Close,Volume\n" + rows)
+    assert c["price"] == 110 and c["prev_close"] == 109 and len(c["series"]) == 11
+    assert market.parse_stooq("No data") is None
