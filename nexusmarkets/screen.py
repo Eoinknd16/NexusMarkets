@@ -25,6 +25,51 @@ FALLBACK = ("AAPL MSFT NVDA AMZN GOOGL META AVGO TSLA BRK.B JPM LLY V UNH XOM MA
             "ORCL CVX KO AMD MRK PEP ADBE TMO LIN ACN MCD CSCO ABT WFC DHR INTU QCOM TXN IBM GE CAT AMGN NOW ISRG PM SPGI").split()
 
 
+NASDAQ_SCREENER = "https://api.nasdaq.com/api/screener/stocks"
+STYLES = ("swing", "growth", "quality")
+STYLE_LABELS = {"swing": "Swing trades (weeks)", "growth": "Growth (months)", "quality": "Long-term quality (years)"}
+
+
+def _num(v) -> float | None:
+    try:
+        return float(str(v).replace("$", "").replace(",", "").replace("%", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_screener(payload: dict, min_cap: float = 3e8, min_price: float = 3, min_volume: float = 300_000) -> list[dict]:
+    rows = ((payload or {}).get("data") or {}).get("rows") or []
+    out = []
+    for r in rows:
+        sym = (r.get("symbol") or "").strip().upper()
+        if not sym or any(ch in sym for ch in "^/ ") or len(sym) > 5:
+            continue  # preferred shares, warrants, units
+        price, cap, vol = _num(r.get("lastsale")), _num(r.get("marketCap")), _num(r.get("volume"))
+        if not price or not cap or not vol or cap < min_cap or price < min_price or vol < min_volume:
+            continue
+        out.append({"symbol": sym, "name": r.get("name"), "sector": r.get("sector"), "price": price,
+                    "cap": cap, "dollar_volume": price * vol})
+    return out
+
+
+async def broad_universe(db, limit: int = 1200) -> list[dict]:
+    """All liquid US stocks over $300M from Nasdaq's public stock list (cached a day), most traded first."""
+    hit = db.cache_get("us_universe", 86400)
+    if hit:
+        return hit
+    rows: list[dict] = []
+    try:
+        r = await net.get(NASDAQ_SCREENER, params={"tableonly": "true", "download": "true", "limit": 10000},
+                          headers={"Accept": "application/json", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"})
+        rows = parse_screener(r.json())
+        rows.sort(key=lambda x: -x["dollar_volume"])
+        rows = rows[:limit]
+    except Exception as e:
+        log.warning("Nasdaq stock list: %s (using the S&P 500 only)", e)
+    db.cache_put("us_universe", rows)
+    return rows
+
+
 async def universe(db) -> list[dict]:
     hit = db.cache_get("sp500", 7 * 86400)
     if hit:
@@ -94,10 +139,100 @@ def quality_points(s: Score, m: dict) -> None:
         s.add(-4, f"Heavy debt ({de:.1f}x equity)")
 
 
-def screen_score(m: dict) -> tuple[int, list[str]]:
+def swing_points(s: Score, m: dict, price: float | None = None) -> None:
+    """Weeks-long trades: stocks already moving, with room to run and enough movement to be worth it."""
+    r13 = m.get("13WeekPriceReturnDaily")
+    rel = m.get("priceRelativeToS&P50013Week")
+    r5 = m.get("5DayPriceReturnDaily")
+    if r13 is not None and r13 >= 30:
+        s.add(12, f"Strong 3-month run ({r13:+.0f}%)")
+    elif r13 is not None and r13 >= 15:
+        s.add(8, f"Up {r13:.0f}% in 3 months")
+    elif r13 is not None and r13 <= -20:
+        s.add(-10, f"Downtrend ({r13:+.0f}% in 3 months)")
+    if rel is not None and rel >= 10:
+        s.add(6, f"Beating the S&P 500 by {rel:.0f} points over 3 months")
+    if r5 is not None and 2 <= r5 <= 12:
+        s.add(4, f"Moving up this week ({r5:+.0f}%)")
+    elif r5 is not None and r5 > 25:
+        s.add(-6, f"Already up {r5:.0f}% this week: chasing it is risky")
+    hi = m.get("52WeekHigh")
+    if hi and price:
+        near = price / hi
+        if near >= 0.95:
+            s.add(8, "Within 5% of its 52-week high (possible breakout)")
+        elif near <= 0.6:
+            s.add(-6, f"{(1 - near) * 100:.0f}% below its 52-week high")
+    v10, v3m = m.get("10DayAverageTradingVolume"), m.get("3MonthAverageTradingVolume")
+    if v10 and v3m and v10 / v3m >= 1.5:
+        s.add(7, f"Trading volume up {v10 / v3m:.1f}x on normal (interest building)")
+    beta = m.get("beta")
+    if beta is not None and 1.2 <= beta <= 2.5:
+        s.add(3, f"Moves enough to swing-trade (beta {beta:.1f})")
+    elif beta is not None and beta < 0.7:
+        s.add(-5, f"Moves slowly (beta {beta:.1f}): little to gain in weeks")
+    elif beta is not None and beta > 3:
+        s.add(-4, f"Extremely jumpy (beta {beta:.1f})")
+    g = m.get("revenueGrowthTTMYoy")
+    if g is not None and g >= 20:
+        s.add(4, f"Revenue growing {g:.0f}% a year (fuel for the move)")
+    margin = m.get("netProfitMarginTTM")
+    if margin is not None and margin < 0:
+        s.add(-3, "Losing money")
+    cap = m.get("marketCapitalization")  # $ millions
+    if cap is not None and 300 <= cap <= 10_000:
+        s.add(3, "Small/mid-sized company: room to run")
+    elif cap is not None and cap >= 200_000:
+        s.add(-4, "Giant company: tends to move slowly")
+
+
+def growth_points(s: Score, m: dict) -> None:
+    """Months-long holds: fast growers with momentum."""
+    g = m.get("revenueGrowthTTMYoy")
+    if g is not None and g >= 30:
+        s.add(12, f"Revenue growing {g:.0f}% a year")
+    elif g is not None and g >= 15:
+        s.add(7, f"Revenue growing {g:.0f}% a year")
+    elif g is not None and g <= 0:
+        s.add(-6, "Revenue not growing")
+    eg = m.get("epsGrowthTTMYoy")
+    if eg is not None and eg >= 25:
+        s.add(5, f"Earnings per share growing {eg:.0f}% a year")
+    r26 = m.get("26WeekPriceReturnDaily")
+    if r26 is not None and r26 >= 20:
+        s.add(8, f"Strong 6-month momentum ({r26:+.0f}%)")
+    elif r26 is not None and r26 <= -25:
+        s.add(-8, f"Falling: {r26:+.0f}% over 6 months")
+    rel = m.get("priceRelativeToS&P50013Week")
+    if rel is not None and rel >= 10:
+        s.add(4, f"Beating the S&P 500 by {rel:.0f} points over 3 months")
+    gm = m.get("grossMarginTTM")
+    if gm is not None and gm >= 50:
+        s.add(3, f"High gross margin ({gm:.0f}%)")
+    margin = m.get("netProfitMarginTTM")
+    if margin is not None and margin < -20:
+        s.add(-6, "Losing a lot of money")
+    pe = m.get("peTTM")
+    if pe is not None and pe > 150:
+        s.add(-4, f"Priced for perfection (P/E {pe:.0f})")
+    cap = m.get("marketCapitalization")
+    if cap is not None and cap <= 50_000:
+        s.add(2, "Not yet a giant: more room to grow")
+
+
+def style_points(s: Score, m: dict, style: str, price: float | None = None) -> None:
+    if style == "swing":
+        swing_points(s, m, price)
+    elif style == "growth":
+        growth_points(s, m)
+    else:
+        quality_points(s, m)
+
+
+def screen_score(m: dict, style: str = "quality", price: float | None = None) -> tuple[int, list[str]]:
     s = Score()
     s.add(40, "Starting point (neutral)")
-    quality_points(s, m)
+    style_points(s, m, style, price)
     return max(0, min(100, s.total)), s.why
 
 
@@ -110,6 +245,9 @@ async def run(db, force: bool = False) -> list:
     if not force and (last.get("day") == now.date().isoformat() or (now.hour, now.minute) < (10, 30)):
         return []
     syms = {u["symbol"]: u for u in await universe(db)}
+    for u in await broad_universe(db):
+        syms.setdefault(u["symbol"], u)
+        syms[u["symbol"]]["price"] = u.get("price")
     extra = [r["ticker"] for r in db.query("SELECT DISTINCT ticker FROM events WHERE ticker IS NOT NULL AND COALESCE(disclosed_on, traded_on, '') >= ?",
                                          ((now.date() - dt.timedelta(days=30)).isoformat(),))]
     extra += [t["ticker"] for t in journal.all_trades(db)]
@@ -124,18 +262,27 @@ async def run(db, force: bool = False) -> list:
         mc = m.get("marketCapitalization")
         if mc is not None and mc < 300:  # Finnhub reports $ millions: skip under $300M
             continue
-        sc, why = screen_score(m)
-        results.append({"ticker": sym, "name": u.get("name"), "sector": u.get("sector"), "score": sc, "reasons": why[1:]})
-    results.sort(key=lambda r: -r["score"])
-    db.set_kv("screen_json", json.dumps({"day": now.date().isoformat(), "count": len(results), "top": results[:100]}))
+        price = u.get("price")
+        row = {"ticker": sym, "name": u.get("name"), "sector": u.get("sector"), "price": price}
+        for st in STYLES:
+            sc, why = screen_score(m, st, price)
+            row[st] = {"score": sc, "reasons": why[1:]}
+        results.append(row)
+    tops = {st: sorted(results, key=lambda r: -r[st]["score"])[:100] for st in STYLES}
+    db.set_kv("screen_json", json.dumps({"day": now.date().isoformat(), "count": len(results),
+                                         "top": [dict(r, score=r["quality"]["score"], reasons=r["quality"]["reasons"]) for r in tops["quality"]],
+                                         "tops": tops}))
     log.info("screen: %d stocks scored", len(results))
     # If today's picks were built before this screen finished, rebuild them so they include it.
     from . import picks
     today = json.loads(db.get_kv("picks_today") or "{}")
-    if today.get("day") == now.date().isoformat() and not today.get("used_screen"):
+    if today.get("day") == now.date().isoformat() and today.get("screen_day") != now.date().isoformat():
         await picks.build(db, today["day"])
     return []
 
 
-def top(db, n: int = 25) -> list[dict]:
-    return (json.loads(db.get_kv("screen_json") or "{}").get("top") or [])[:n]
+def top(db, n: int = 25, style: str = "quality") -> list[dict]:
+    data = json.loads(db.get_kv("screen_json") or "{}")
+    if data.get("tops", {}).get(style):
+        return [dict(r, score=r[style]["score"], reasons=r[style]["reasons"]) for r in data["tops"][style][:n]]
+    return (data.get("top") or [])[:n]

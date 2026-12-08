@@ -67,13 +67,35 @@ def passes(rv: dict, c: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def style(db) -> str:
+    v = db.get_kv("picks_style") or "swing"
+    return v if v in screen.STYLES else "swing"
+
+
+def plan(st: str, price: float | None, beta: float | None) -> dict | None:
+    """A simple practice plan: where to admit you're wrong, a target at twice that distance, and how long to give it.
+    Rules of thumb for paper trading, not advice."""
+    if not price:
+        return None
+    if st == "swing":
+        stop = 0.10 if (beta or 1) >= 1.8 else 0.08
+        return {"stop": round(price * (1 - stop), 2), "target": round(price * (1 + 2 * stop), 2),
+                "stop_pct": -stop * 100, "target_pct": 2 * stop * 100, "horizon": "2 to 8 weeks"}
+    if st == "growth":
+        return {"stop": round(price * 0.85, 2), "target": round(price * 1.35, 2), "stop_pct": -15.0, "target_pct": 35.0,
+                "horizon": "3 to 9 months"}
+    return {"stop": None, "target": None, "stop_pct": None, "target_pct": None,
+            "horizon": "years: check the business every quarter rather than the price"}
+
+
 async def build(db, day: str | None = None) -> dict:
     day = day or dt.date.today().isoformat()
+    st = style(db)
     since = (dt.date.today() - dt.timedelta(days=30)).isoformat()
     from_signals = [r["ticker"] for r in db.query(
         "SELECT ticker, MAX(score) AS s FROM events WHERE ticker IS NOT NULL AND side IN ('buy','new','add') "
         "AND COALESCE(disclosed_on, traded_on, '') >= ? GROUP BY ticker ORDER BY s DESC LIMIT 20", (since,))]
-    from_screen = [r["ticker"] for r in screen.top(db, 25)]
+    from_screen = [r["ticker"] for r in screen.top(db, 25, st)]
     origin = {t: "signal" for t in from_signals}
     for t in from_screen:
         origin[t] = "both" if t in origin else "screen"
@@ -81,15 +103,17 @@ async def build(db, day: str | None = None) -> dict:
     chosen, rejected = [], []
     for sym in cands:
         try:
-            rv = await review.review(db, sym)
+            rv = await review.review(db, sym, st)
             c = await company.company(db, sym)
         except Exception as e:
             log.info("picks %s: %s", sym, e)
             continue
         ok, why = passes(rv, c)
         if ok:
+            price = (c.get("quote") or {}).get("price")
+            beta = (c.get("price_stats") or {}).get("beta")
             chosen.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"], "origin": origin.get(sym),
-                           "price": (c.get("quote") or {}).get("price"),
+                           "price": price, "plan": plan(st, price, beta),
                            "reasons": [w for w in rv["breakdown"] if not w.startswith("+40")][:6]})
         else:
             rejected.append({"ticker": sym, "score": rv["score"], "why": why})
@@ -101,7 +125,9 @@ async def build(db, day: str | None = None) -> dict:
             db.conn.execute("INSERT OR IGNORE INTO picks(day,ticker,rank,score,price,verdict,reasons) VALUES(?,?,?,?,?,?,?)",
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
     out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time(),
-           "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals)}
+           "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals),
+           "style": st, "style_label": screen.STYLE_LABELS[st],
+           "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day")}
     db.set_kv("picks_today", json.dumps(out))
     log.info("picks %s: %d of %d", day, len(chosen), len(cands))
     return out

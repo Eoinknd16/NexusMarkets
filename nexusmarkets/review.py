@@ -22,8 +22,14 @@ def verdict(score: int) -> str:
     return "Caution: more red flags than reasons"
 
 
-async def review(db, sym: str) -> dict:
+def current_style(db) -> str:
+    st = db.get_kv("picks_style") or "swing"
+    return st if st in screen.STYLES else "swing"
+
+
+async def review(db, sym: str, style: str | None = None) -> dict:
     sym = sym.upper().strip()
+    style = style if style in screen.STYLES else current_style(db)
     c = await company.company(db, sym)
     h = await company.health(db, sym)
     since = (dt.date.today() - dt.timedelta(days=90)).isoformat()
@@ -78,8 +84,8 @@ async def review(db, sym: str) -> dict:
     st = c.get("price_stats") or {}
     m = await screen.metrics(db, sym) if settings.finnhub_key else None
     if m:
-        # Momentum, growth, profitability, valuation, debt (same rules as the market-wide screen).
-        screen.quality_points(s, m)
+        # Same rules as the market-wide screen for the chosen style (swing / growth / long-term quality).
+        screen.style_points(s, m, style, (c.get("quote") or {}).get("price"))
         health_points(s, {k: v for k, v in h.items() if k not in ("net_income_ttm", "revenue_growth_yoy_pct")})
     else:
         health_points(s, h)
@@ -109,7 +115,8 @@ async def review(db, sym: str) -> dict:
 
     score = max(0, min(100, s.total))
     return {
-        "symbol": sym, "name": c.get("name"), "score": score, "verdict": verdict(score),
+        "symbol": sym, "name": c.get("name"), "score": score, "verdict": verdict(score), "style": style,
+        "style_label": screen.STYLE_LABELS[style],
         "breakdown": s.why,
         "t212": c.get("t212"),
         "signals_90d": len(ev),

@@ -21,7 +21,7 @@ def test_picks_filter_rank_and_track(tmp_path, monkeypatch):
         db.upsert_events([Event(id=f"e{i}", source="insider", actor="A", side="buy", ticker=t, title="t", disclosed_on=today, score=80 - i)])
     scores = {"GOOD": 70, "CHEAP": 90, "EARN": 85, "MEH": 50, "BEST": 75}
 
-    async def fake_review(db_, sym):
+    async def fake_review(db_, sym, style=None):
         return {"score": scores[sym], "verdict": "v", "name": sym, "breakdown": ["+40 · Starting point (neutral)", "+18 · x"]}
 
     async def fake_company(db_, sym):
@@ -78,7 +78,7 @@ def test_screen_score_and_candidates(tmp_path, monkeypatch):
     db.set_kv("screen_json", '{"day": "x", "top": [{"ticker": "SCRN", "score": 72}]}')
     db.upsert_events([Event(id="e1", source="insider", actor="A", side="buy", ticker="SIG", title="t", disclosed_on=TODAY.isoformat(), score=70)])
 
-    async def fake_review(db_, sym):
+    async def fake_review(db_, sym, style=None):
         return {"score": 65, "verdict": "v", "name": sym, "breakdown": []}
 
     async def fake_company(db_, sym):
@@ -88,3 +88,31 @@ def test_screen_score_and_candidates(tmp_path, monkeypatch):
     out = asyncio.run(picks.build(db))
     assert {p["ticker"]: p["origin"] for p in out["picks"]} == {"SIG": "signal", "SCRN": "screen"}
     assert out["used_screen"] and out["from_screen"] == 1
+
+
+def test_swing_style_prefers_movers_and_plans():
+    from nexusmarkets import screen
+    mover = {"13WeekPriceReturnDaily": 35, "priceRelativeToS&P50013Week": 25, "5DayPriceReturnDaily": 5, "52WeekHigh": 50,
+             "10DayAverageTradingVolume": 3.0, "3MonthAverageTradingVolume": 1.5, "beta": 1.6, "revenueGrowthTTMYoy": 40,
+             "marketCapitalization": 4000}
+    steady = {"13WeekPriceReturnDaily": 3, "26WeekPriceReturnDaily": 8, "netProfitMarginTTM": 30, "roeTTM": 40, "peTTM": 18,
+              "revenueGrowthTTMYoy": 8, "beta": 0.6, "marketCapitalization": 900000, "52WeekHigh": 200}
+    sw_mover, _ = screen.screen_score(mover, "swing", 49.0)
+    sw_steady, _ = screen.screen_score(steady, "swing", 150.0)
+    q_steady, _ = screen.screen_score(steady, "quality")
+    q_mover, _ = screen.screen_score(mover, "quality")
+    assert sw_mover > 80 and sw_steady < 40      # swing likes the mover, not the giant
+    assert q_steady > q_mover                     # long-term likes the steady giant
+    p = picks.plan("swing", 100.0, 2.0)
+    assert p["stop"] == 90.0 and p["target"] == 120.0 and "weeks" in p["horizon"]
+    assert picks.plan("quality", 100.0, 1.0)["stop"] is None
+
+
+def test_parse_screener():
+    from nexusmarkets import screen
+    rows = screen.parse_screener({"data": {"rows": [
+        {"symbol": "ABC", "name": "Abc", "lastsale": "$12.50", "marketCap": "1,500,000,000", "volume": "900000", "sector": "Tech"},
+        {"symbol": "TINY", "lastsale": "$9", "marketCap": "50000000", "volume": "900000"},
+        {"symbol": "PEN", "lastsale": "$1.20", "marketCap": "900000000", "volume": "9000000"},
+        {"symbol": "XYZ^A", "lastsale": "$25", "marketCap": "9000000000", "volume": "900000"}]}})
+    assert [r["symbol"] for r in rows] == ["ABC"] and rows[0]["price"] == 12.5
