@@ -49,15 +49,50 @@ async def chart(db, sym: str, rng: str = "2y", max_age: float = 30 * 60) -> dict
     hit = db.cache_get(key, max_age)
     if hit is not None:
         return hit or None
-    try:
-        r = await net.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol(sym)}",
-                          params={"range": rng, "interval": "1d"})
-        data = parse_chart(r.json())
-    except Exception as e:
-        log.debug("chart %s: %s", sym, e)
-        data = None
+    data = None
+    for host in ("query1", "query2"):
+        try:
+            r = await net.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{yahoo_symbol(sym)}",
+                              params={"range": rng, "interval": "1d"})
+            data = parse_chart(r.json())
+            if data and data["series"]:
+                break
+        except Exception as e:
+            log.info("yahoo chart %s (%s): %s", sym, host, e)
+    if not data or not data["series"]:
+        # Yahoo sometimes refuses cloud servers; Stooq's free daily CSV is the fallback.
+        try:
+            data = await stooq_chart(sym, rng)
+        except Exception as e:
+            log.info("stooq chart %s: %s", sym, e)
+            data = None
     db.cache_put(key, data or {})
     return data
+
+
+def parse_stooq(csv_text: str, rng: str = "2y") -> dict | None:
+    rows = [ln.split(",") for ln in csv_text.strip().splitlines()[1:]]
+    series = []
+    for r in rows:
+        try:
+            series.append((r[0], float(r[4])))
+        except (IndexError, ValueError):
+            continue
+    if not series:
+        return None
+    years = {"1y": 1, "2y": 2, "5y": 5}.get(rng, 2)
+    cutoff = (dt.date.today() - dt.timedelta(days=366 * years)).isoformat()
+    series = [p for p in series if p[0] >= cutoff]
+    return {"price": series[-1][1], "prev_close": series[-2][1] if len(series) > 1 else None,
+            "currency": None, "name": None, "series": series}
+
+
+async def stooq_chart(sym: str, rng: str = "2y") -> dict | None:
+    s = sym.lower().replace(".", "-")
+    if "." not in s and not s.endswith(".us"):
+        s += ".us"
+    r = await net.get("https://stooq.com/q/d/l/", params={"s": s, "i": "d"})
+    return parse_stooq(r.text, rng)
 
 
 def parse_rss(xml_text: str, limit: int = 8) -> list[dict]:
