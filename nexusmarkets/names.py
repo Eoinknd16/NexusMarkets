@@ -29,6 +29,8 @@ class NameIndex:
         self.by_norm: dict[str, str] = {}
         self.by_first2: dict[str, str] = {}
         self.symbols: set[str] = set()
+        self.cik: dict[str, str] = {}     # symbol -> 10-digit CIK
+        self.title: dict[str, str] = {}   # symbol -> SEC company name
 
     def load(self, data: dict) -> None:
         # The SEC file lists a company's main share class first, so keep the first symbol seen.
@@ -37,6 +39,9 @@ class NameIndex:
             if not sym:
                 continue
             self.symbols.add(sym.upper())
+            if row.get("cik_str"):
+                self.cik.setdefault(sym.upper(), str(row["cik_str"]).zfill(10))
+                self.title.setdefault(sym.upper(), title)
             n = normalize(title)
             if n:
                 self.by_norm.setdefault(n, sym.upper())

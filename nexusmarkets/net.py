@@ -28,6 +28,8 @@ def _headers_for(host: str, extra: dict[str, str] | None) -> dict[str, str]:
     h = {"Accept-Encoding": "gzip, deflate"}
     if host.endswith("sec.gov"):
         h["User-Agent"] = settings.sec_user_agent or "NexusMarkets set-SEC_USER_AGENT@example.com"
+    elif host.endswith("wikipedia.org"):  # Wikimedia asks bots to say who they are
+        h["User-Agent"] = f"NexusMarkets/1.0 ({settings.sec_user_agent or 'personal use'})"
     else:
         h["User-Agent"] = BROWSER_UA
     if extra:
