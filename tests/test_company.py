@@ -75,7 +75,7 @@ def test_price_stats_and_flags():
 def test_company_endpoint_offline(tmp_path, monkeypatch):
     db = Db(str(tmp_path / "c.db"))
 
-    async def fake_chart(db_, sym, rng="2y", max_age=0):
+    async def fake_chart(db_, sym, rng="2y", max_age=0, live=True):
         return {"price": 180.0, "prev_close": 1.0, "currency": "USD", "name": "Acme Widgets", "series": series(800)}
 
     async def fake_sec(db_, url, key, max_age):

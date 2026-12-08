@@ -105,3 +105,38 @@ def test_stooq():
     c = market.parse_stooq("Date,Open,High,Low,Close,Volume\n" + rows)
     assert c["price"] == 110 and c["prev_close"] == 109 and len(c["series"]) == 11
     assert market.parse_stooq("No data") is None
+
+
+def test_13f_with_schema_attributes():
+    xml = ('<?xml version="1.0"?>\n<informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable" '
+           'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://x y.xsd">\n'
+           '<infoTable><nameOfIssuer>APPLE INC</nameOfIssuer><cusip>037833100</cusip><value>5</value>'
+           '<shrsOrPrnAmt><sshPrnamt>2</sshPrnamt></shrsOrPrnAmt></infoTable></informationTable>')
+    assert funds.parse_infotable(xml)["037833100"]["shares"] == 2
+
+
+def test_chart_merges_history_and_live(monkeypatch, tmp_path):
+    import asyncio
+    from nexusmarkets.db import Db
+    db = Db(str(tmp_path / "m.db"))
+    today = dt.date.today()
+    hist = {"series": [((today - dt.timedelta(days=2)).isoformat(), 10.0), ((today - dt.timedelta(days=1)).isoformat(), 11.0)],
+            "price": 11.0, "currency": "USD", "name": "X"}
+
+    async def h(db_, s):
+        return hist
+
+    async def live(db_, s):
+        return {"price": 12.0, "prev_close": 11.0}
+
+    async def none(db_, s):
+        return None
+    monkeypatch.setattr(market, "_history", h)
+    monkeypatch.setattr(market, "_live", live)
+    c = asyncio.run(market.chart(db, "x"))
+    assert c["price"] == 12.0 and c["prev_close"] == 11.0 and c["series"][-1] == (today.isoformat(), 12.0) and not c["quote_only"]
+    monkeypatch.setattr(market, "_history", none)
+    c = asyncio.run(market.chart(db, "x"))
+    assert c["quote_only"] and len(c["series"]) == 2
+    monkeypatch.setattr(market, "_live", none)
+    assert asyncio.run(market.chart(db, "x")) is None

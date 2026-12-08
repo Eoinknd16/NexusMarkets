@@ -69,7 +69,7 @@ async def run(db, max_tickers: int = 250) -> dict:
         "SELECT id, source, actor, ticker, score, COALESCE(disclosed_on, traded_on) AS d FROM events "
         "WHERE ticker IS NOT NULL AND side IN ('buy','new','add') AND COALESCE(disclosed_on, traded_on) >= ? "
         "ORDER BY d DESC", (since,))
-    bench = await market.chart(db, BENCH, "2y", max_age=12 * 3600)
+    bench = await market.chart(db, BENCH, "2y", max_age=12 * 3600, live=False)
     if not bench:
         return {}
     tickers = []
@@ -81,7 +81,7 @@ async def run(db, max_tickers: int = 250) -> dict:
     for e in events:
         if e["ticker"] not in tickers:
             continue
-        c = await market.chart(db, e["ticker"], "2y", max_age=12 * 3600)
+        c = await market.chart(db, e["ticker"], "2y", max_age=12 * 3600, live=False)
         if not c:
             continue
         r = {"source": e["source"], "actor": e["actor"], "score": e["score"]}
