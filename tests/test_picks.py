@@ -43,3 +43,20 @@ def test_picks_filter_rank_and_track(tmp_path, monkeypatch):
         db.conn.execute("UPDATE picks SET day=?", ((TODAY - dt.timedelta(days=10)).isoformat(),))
     h = asyncio.run(picks.history(db))
     assert h["judged"] == 2 and h["beat_spy"] == 2 and h["avg_return_pct"] > h["avg_spy_pct"]
+
+
+def test_interval_due_rules():
+    U = dt.timezone.utc
+    wed_14 = dt.datetime(2026, 12, 9, 14, 5, tzinfo=U)  # a Wednesday
+    an_hour_ago = {"day": "2026-12-09", "built_at": (wed_14 - dt.timedelta(minutes=62)).timestamp()}
+    assert picks.is_due(wed_14, "hourly", an_hour_ago)
+    assert not picks.is_due(wed_14, "4h", an_hour_ago)
+    assert not picks.is_due(dt.datetime(2026, 12, 12, 15, 0, tzinfo=U), "hourly", {})  # Saturday: market shut
+    assert not picks.is_due(dt.datetime(2026, 12, 9, 22, 0, tzinfo=U), "hourly", {})  # after the close
+    assert not picks.is_due(wed_14, "daily", an_hour_ago)  # already built today
+    assert picks.is_due(wed_14, "daily", {"day": "2026-12-08", "built_at": 1})
+    mon_12 = dt.datetime(2026, 12, 14, 12, 10, tzinfo=U)
+    assert picks.is_due(mon_12, "weekly", {"built_at": (mon_12 - dt.timedelta(days=7)).timestamp()})
+    assert not picks.is_due(wed_14, "weekly", {"built_at": (wed_14 - dt.timedelta(days=2)).timestamp()})
+    nxt = picks.next_run(dt.datetime(2026, 12, 9, 21, 30, tzinfo=U), "hourly", {})
+    assert dt.datetime.fromtimestamp(nxt, U).hour == 13
