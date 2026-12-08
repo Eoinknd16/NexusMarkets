@@ -43,10 +43,30 @@ def is_exec(role: str) -> bool:
     return any(w in r for w in EXEC_WORDS)
 
 
+HEALTH_CAP = -20
+
+
 def health_points(s: Score, h: dict | None) -> None:
-    """Company-level penalties shared by feed items and stock reviews."""
+    """Company-level penalties shared by feed items and stock reviews. Losses, a collapse, a reverse
+    split and a sub-$5 price usually describe the same trouble, so together they take at most 20 points."""
     if not h:
         return
+    sub = Score()
+    _health_items(sub, h)
+    budget = HEALTH_CAP
+    for line in sub.why:
+        pts = int(line.split(" ·")[0].replace("−", "-").replace("+", ""))
+        if pts < 0:
+            if budget >= 0:
+                continue
+            take = max(pts, budget)
+            budget -= take
+            s.add(take, line.split(" · ", 1)[1] + ("" if take == pts else " (capped)"))
+        else:
+            s.add(pts, line.split(" · ", 1)[1])
+
+
+def _health_items(s: Score, h: dict) -> None:
     ni = h.get("net_income_ttm")
     if ni is not None and ni < 0:
         s.add(-8, "Company lost money over the last 12 months")
