@@ -100,7 +100,8 @@ URL=""
 if [ "$PROXIED" = 1 ]; then
   sleep 2
   for U in "https://$DOMAIN/markets" "http://$DOMAIN/markets"; do
-    curl -fs "$U/api/health" >/dev/null && { URL="$U"; break; }
+    # Must be the NexusMarkets server's own JSON, not the website's page.
+    curl -fs "$U/api/health" 2>/dev/null | grep -q '"ok":true' && { URL="$U"; break; }
   done
 fi
 if [ -n "$URL" ]; then
