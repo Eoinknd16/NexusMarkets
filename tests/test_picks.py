@@ -60,3 +60,31 @@ def test_interval_due_rules():
     assert not picks.is_due(wed_14, "weekly", {"built_at": (wed_14 - dt.timedelta(days=2)).timestamp()})
     nxt = picks.next_run(dt.datetime(2026, 12, 9, 21, 30, tzinfo=U), "hourly", {})
     assert dt.datetime.fromtimestamp(nxt, U).hour == 13
+
+
+def test_screen_score_and_candidates(tmp_path, monkeypatch):
+    from nexusmarkets import screen
+    good = {"26WeekPriceReturnDaily": 30, "52WeekPriceReturnDaily": 45, "revenueGrowthTTMYoy": 25, "epsGrowthTTMYoy": 30,
+            "netProfitMarginTTM": 22, "roeTTM": 25, "peTTM": 18, "marketCapitalization": 50000}
+    bad = {"26WeekPriceReturnDaily": -40, "revenueGrowthTTMYoy": -20, "netProfitMarginTTM": -10, "peTTM": None,
+           "totalDebt/totalEquityQuarterly": 4, "marketCapitalization": 2000}
+    sg, why = screen.screen_score(good)
+    sb, _ = screen.screen_score(bad)
+    assert sg == 40 + 7 + 4 + 6 + 4 + 5 + 3 + 3 and sb == 40 - 7 - 5 - 8 - 4
+    assert all(w[0] in "+−" for w in why)
+
+    db = Db(str(tmp_path / "s.db"))
+    picks.ensure(db)
+    db.set_kv("screen_json", '{"day": "x", "top": [{"ticker": "SCRN", "score": 72}]}')
+    db.upsert_events([Event(id="e1", source="insider", actor="A", side="buy", ticker="SIG", title="t", disclosed_on=TODAY.isoformat(), score=70)])
+
+    async def fake_review(db_, sym):
+        return {"score": 65, "verdict": "v", "name": sym, "breakdown": []}
+
+    async def fake_company(db_, sym):
+        return {"quote": {"price": 50.0}, "t212": None, "filings": [], "earnings": {}}
+    monkeypatch.setattr(review, "review", fake_review)
+    monkeypatch.setattr(company, "company", fake_company)
+    out = asyncio.run(picks.build(db))
+    assert {p["ticker"]: p["origin"] for p in out["picks"]} == {"SIG": "signal", "SCRN": "screen"}
+    assert out["used_screen"] and out["from_screen"] == 1

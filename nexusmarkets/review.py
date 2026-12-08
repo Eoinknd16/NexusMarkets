@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from . import company, enrich, names
+from . import company, enrich, names, screen
 from .scoring import Score, health_points, is_exec, track_points
 from .config import settings
 
@@ -75,19 +75,25 @@ async def review(db, sym: str) -> dict:
     if any(e["source"] == "trump" and e["side"] == "buy" for e in ev):
         s.add(4, "In a recent Trump purchase report")
 
-    health_points(s, h)
     st = c.get("price_stats") or {}
-    m3 = st.get("change_3m_pct") or h.get("change_3m_pct")
-    if m3 is not None and m3 >= 20:
-        s.add(4, f"Strong 3-month trend ({m3:+.0f}%)")
-    elif m3 is not None and m3 <= -25:
-        s.add(-6, f"Falling hard ({m3:+.0f}% in 3 months)")
-    pe = c.get("pe_ratio")
-    ni = (c.get("fundamentals") or {}).get("net_income_ttm")
-    if pe is not None and pe > 80:
-        s.add(-4, f"Expensive: P/E of {pe:.0f}")
-    elif pe is not None and pe < 15 and (ni or 0) > 0:
-        s.add(3, f"Cheap on earnings: P/E of {pe:.0f}")
+    m = await screen.metrics(db, sym) if settings.finnhub_key else None
+    if m:
+        # Momentum, growth, profitability, valuation, debt (same rules as the market-wide screen).
+        screen.quality_points(s, m)
+        health_points(s, {k: v for k, v in h.items() if k not in ("net_income_ttm", "revenue_growth_yoy_pct")})
+    else:
+        health_points(s, h)
+        m3 = st.get("change_3m_pct") or h.get("change_3m_pct")
+        if m3 is not None and m3 >= 20:
+            s.add(4, f"Strong 3-month trend ({m3:+.0f}%)")
+        elif m3 is not None and m3 <= -25:
+            s.add(-6, f"Falling hard ({m3:+.0f}% in 3 months)")
+        pe = c.get("pe_ratio")
+        ni = (c.get("fundamentals") or {}).get("net_income_ttm")
+        if pe is not None and pe > 80:
+            s.add(-4, f"Expensive: P/E of {pe:.0f}")
+        elif pe is not None and pe < 15 and (ni or 0) > 0:
+            s.add(3, f"Cheap on earnings: P/E of {pe:.0f}")
     vol = st.get("volatility_pct")
     if vol is not None and vol >= 80:
         s.add(-4, f"Extremely volatile (~{vol:.0f}% a year)")
