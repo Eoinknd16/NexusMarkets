@@ -75,7 +75,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
-    tasks.append(loop("picks", picksmod.daily_job, 20, 6 * 60))
+    tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
     for t in running:
@@ -204,7 +204,25 @@ async def search(q: str):
 async def picks():
     raw = get_db().get_kv("picks_today")
     today = json.loads(raw) if raw else {"day": None, "picks": [], "pending": True}
-    return {"today": today, "track": await picksmod.history(get_db())}
+    return {"today": today, "track": await picksmod.history(get_db()), "settings": picks_settings_now()}
+
+
+def picks_settings_now() -> dict:
+    d = get_db()
+    every = picksmod.interval(d)
+    last = json.loads(d.get_kv("picks_today") or "{}")
+    return {"interval": every, "options": picksmod.LABELS, "last_built": last.get("built_at"),
+            "next_at": picksmod.next_run(dt.datetime.now(dt.timezone.utc), every, last)}
+
+
+class PicksSettingsIn(BaseModel):
+    interval: Literal["hourly", "4h", "daily", "weekly"]
+
+
+@app.put("/api/picks/settings", dependencies=[Depends(auth)])
+async def set_picks_settings(p: PicksSettingsIn):
+    get_db().set_kv("picks_interval", p.interval)
+    return picks_settings_now()
 
 
 @app.get("/api/quotes", dependencies=[Depends(auth)])

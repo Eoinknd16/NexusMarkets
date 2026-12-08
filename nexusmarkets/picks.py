@@ -23,6 +23,10 @@ from .sources import market
 log = logging.getLogger(__name__)
 MAX_PICKS = 5
 MIN_SCORE = 60
+# How often the list is rebuilt (set from the app). Hourly / 4-hourly only run on weekdays while the
+# US market is open (13:30-21:00 UTC, from 13:00 to catch the open): nothing changes outside it.
+INTERVALS = {"hourly": 3600, "4h": 4 * 3600, "daily": 86400, "weekly": 7 * 86400}
+LABELS = {"hourly": "Every hour (market hours)", "4h": "Every 4 hours (market hours)", "daily": "Daily, before the US open", "weekly": "Weekly, Monday before the open"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS picks (
@@ -87,9 +91,9 @@ async def build(db, day: str | None = None) -> dict:
     chosen.sort(key=lambda p: -p["score"])
     chosen = chosen[:MAX_PICKS]
     with db.lock, db.conn:
-        db.conn.execute("DELETE FROM picks WHERE day=?", (day,))
         for i, p in enumerate(chosen, 1):
-            db.conn.execute("INSERT INTO picks(day,ticker,rank,score,price,verdict,reasons) VALUES(?,?,?,?,?,?,?)",
+            # One row per stock per day: the first time it's picked is the price its track record is judged from.
+            db.conn.execute("INSERT OR IGNORE INTO picks(day,ticker,rank,score,price,verdict,reasons) VALUES(?,?,?,?,?,?,?)",
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
     out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time()}
     db.set_kv("picks_today", json.dumps(out))
@@ -97,13 +101,50 @@ async def build(db, day: str | None = None) -> dict:
     return out
 
 
+def interval(db) -> str:
+    v = db.get_kv("picks_interval") or "daily"
+    return v if v in INTERVALS else "daily"
+
+
+def is_due(now: dt.datetime, every: str, last: dict) -> bool:
+    """now is UTC. last is the previous build ({"day", "built_at"}) or {}."""
+    built = last.get("built_at") or 0
+    weekday = now.weekday() < 5
+    if every in ("hourly", "4h"):
+        in_hours = weekday and 13 <= now.hour < 21
+        return in_hours and now.timestamp() - built >= INTERVALS[every] - 300
+    if every == "weekly":
+        if not built:
+            return now.hour >= 12
+        last_week = dt.datetime.fromtimestamp(built, dt.timezone.utc).isocalendar()[:2]
+        new_week_monday = now.isocalendar()[:2] != last_week and now.weekday() == 0 and now.hour >= 12
+        return new_week_monday or (now.timestamp() - built > 8 * 86400)  # catch up if Monday was missed
+    return last.get("day") != now.date().isoformat() and now.hour >= 12
+
+
+def next_run(now: dt.datetime, every: str, last: dict) -> float | None:
+    """Rough time of the next rebuild, for the app to show."""
+    built = last.get("built_at") or 0
+    t = now.replace(minute=0, second=0, microsecond=0)
+    for _ in range(24 * 9):
+        t += dt.timedelta(hours=1)
+        if every in ("hourly", "4h"):
+            if t.weekday() < 5 and 13 <= t.hour < 21 and t.timestamp() - built >= INTERVALS[every] - 300:
+                return t.timestamp()
+        elif every == "weekly":
+            if t.weekday() == 0 and t.hour == 12:
+                return t.timestamp()
+        elif t.hour == 12:
+            return t.timestamp()
+    return None
+
+
 async def daily_job(db) -> list:
-    """Runs often; builds once a day after 12:00 UTC (before the 14:30 UTC US open)."""
+    """Runs every 10 minutes; rebuilds the list when the chosen interval says so."""
     now = dt.datetime.now(dt.timezone.utc)
-    today = now.date().isoformat()
-    cur = json.loads(db.get_kv("picks_today") or "{}")
-    if cur.get("day") != today and now.hour >= 12:
-        await build(db, today)
+    last = json.loads(db.get_kv("picks_today") or "{}")
+    if is_due(now, interval(db), last):
+        await build(db, now.date().isoformat())
     return []
 
 
