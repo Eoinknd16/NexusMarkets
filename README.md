@@ -19,7 +19,19 @@ Nothing here connects to your Trading 212 account or can place a trade.
 
 ---
 
-## Set it up on the Oracle VPS
+## Quick install (one command)
+
+From PowerShell on your PC:
+
+```
+ssh -t -i C:\Users\ekennedy\Documents\oracle\<your-key-file> ubuntu@130.162.188.190 "curl -fsSL https://raw.githubusercontent.com/Eoinknd16/NexusMarkets/main/scripts/install.sh | bash -s -- clashpointgames.com"
+```
+
+It installs the code, makes a `.env` with a random token (asking for your email for SEC), starts it in Docker on `127.0.0.1:8787`, and adds `https://clashpointgames.com/markets/` to the web server that already runs your site. No new port is needed. Config backups go in `~/NexusMarkets/backups`; if the web server rejects the change, the old config is put back. At the end it prints the address and token to enter in Nexus.
+
+The manual steps below do the same with a public port instead.
+
+## Set it up on the Oracle VPS (manual)
 
 You already have Docker on the server. About 10 minutes.
 
