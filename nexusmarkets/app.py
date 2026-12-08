@@ -115,9 +115,15 @@ async def diag_prices(sym: str = "SPY"):
         ("yahoo", f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", {"range": "5d", "interval": "1d"}),
         ("stooq", "https://stooq.com/q/d/l/", {"s": sym.lower() + ".us", "i": "d"}),
         ("finnhub", "https://finnhub.io/api/v1/quote", {"symbol": sym, "token": settings.finnhub_key}),
+        ("nasdaq", f"https://api.nasdaq.com/api/quote/{sym}/historical", {"assetclass": "etf", "limit": 5}),
+        ("tiingo", f"https://api.tiingo.com/tiingo/daily/{sym.lower()}/prices", {"token": settings.tiingo_key}),
     ]:
+        if name == "tiingo" and not settings.tiingo_key:
+            out[name] = {"ok": False, "error": "no TIINGO_API_KEY set"}
+            continue
         try:
-            r = await net.get(url, params=params)
+            hdrs = {"Accept": "application/json", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"} if name == "nasdaq" else None
+            r = await net.get(url, params=params, headers=hdrs)
             out[name] = {"ok": True, "status": r.status_code, "sample": _redact(r.text[:120])}
         except Exception as e:
             out[name] = {"ok": False, "error": _redact(str(e)[:200])}

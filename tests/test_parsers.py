@@ -140,3 +140,12 @@ def test_chart_merges_history_and_live(monkeypatch, tmp_path):
     assert c["quote_only"] and len(c["series"]) == 2
     monkeypatch.setattr(market, "_live", none)
     assert asyncio.run(market.chart(db, "x")) is None
+
+
+def test_nasdaq_and_tiingo_parsers():
+    n = market.parse_nasdaq({"data": {"tradesTable": {"rows": [
+        {"date": "12/05/2026", "close": "$1,210.50"}, {"date": "12/04/2026", "close": "$1,200.00"}]}}})
+    assert n["series"] == [("2026-12-04", 1200.0), ("2026-12-05", 1210.5)] and n["prev_close"] == 1200.0
+    assert market.parse_nasdaq({"data": None}) is None
+    t = market.parse_tiingo([{"date": "2026-12-04T00:00:00.000Z", "close": 10, "adjClose": 9.5}])
+    assert t["series"] == [("2026-12-04", 9.5)]

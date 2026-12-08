@@ -41,6 +41,7 @@ class Settings:
 
     bargo_key: str = field(default_factory=lambda: os.getenv("BARGO_API_KEY", ""))
     finnhub_key: str = field(default_factory=lambda: os.getenv("FINNHUB_API_KEY", ""))
+    tiingo_key: str = field(default_factory=lambda: os.getenv("TIINGO_API_KEY", ""))
 
     t212_key: str = field(default_factory=lambda: os.getenv("T212_API_KEY", ""))
     t212_secret: str = field(default_factory=lambda: os.getenv("T212_API_SECRET", ""))

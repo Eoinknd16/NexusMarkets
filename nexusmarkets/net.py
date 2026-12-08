@@ -14,7 +14,7 @@ BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 _client: httpx.AsyncClient | None = None
 _last_hit: dict[str, float] = {}
 _locks: dict[str, asyncio.Lock] = {}
-MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 0.3}
+MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 0.3, "api.nasdaq.com": 0.5, "api.tiingo.com": 0.3}
 
 
 def client() -> httpx.AsyncClient:
@@ -47,7 +47,7 @@ async def get(url: str, headers: dict[str, str] | None = None, params: dict | No
             await asyncio.sleep(wait)
         _last_hit[host] = time.monotonic()
     # Price/quote sites get a short timeout so one that ignores us doesn't hold everything up.
-    fast = any(h in host for h in ("yahoo.com", "stooq.com", "finnhub.io"))
+    fast = any(h in host for h in ("yahoo.com", "stooq.com", "finnhub.io", "nasdaq.com", "tiingo.com"))
     r = await client().get(url, headers=_headers_for(host, headers), params=params,
                            timeout=10.0 if fast else httpx.USE_CLIENT_DEFAULT)
     if r.status_code >= 400:
