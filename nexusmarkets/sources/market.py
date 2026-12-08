@@ -47,7 +47,7 @@ def close_on(series: list[tuple[str, float]], day: str | None) -> float | None:
 async def chart(db, sym: str, rng: str = "2y", max_age: float = 30 * 60) -> dict | None:
     key = f"chart:{sym}:{rng}"
     hit = db.cache_get(key, max_age)
-    if hit is not None:
+    if hit is not None and (hit or db.cache_get(key + ":fail", 120) is not None):
         return hit or None
     data = None
     for host in ("query1", "query2"):
@@ -66,7 +66,23 @@ async def chart(db, sym: str, rng: str = "2y", max_age: float = 30 * 60) -> dict
         except Exception as e:
             log.info("stooq chart %s: %s", sym, e)
             data = None
+    if not data and settings.finnhub_key:
+        # Last resort: Finnhub's live quote (no history on the free plan, but at least a price).
+        try:
+            q = (await net.get("https://finnhub.io/api/v1/quote", params={"symbol": sym.upper(), "token": settings.finnhub_key})).json()
+            if q.get("c"):
+                today = dt.date.today().isoformat()
+                yday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+                data = {"price": q["c"], "prev_close": q.get("pc"), "currency": "USD", "name": None,
+                        "series": [(yday, q.get("pc") or q["c"]), (today, q["c"])], "quote_only": True}
+        except Exception as e:
+            log.info("finnhub quote %s: %s", sym, e)
+    if not data:
+        log.warning("no price for %s from Yahoo, Stooq or Finnhub", sym)
+    # Failures are only remembered for 2 minutes so a blip doesn't blank prices for half an hour.
     db.cache_put(key, data or {})
+    if not data:
+        db.cache_put(key + ":fail", 1)
     return data
 
 

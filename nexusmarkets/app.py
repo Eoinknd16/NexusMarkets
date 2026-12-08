@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import re
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -101,6 +102,31 @@ async def enrich(items: list[dict], perf: bool = True) -> list[dict]:
 async def health():
     return {"ok": True, "jobs": status, "sec_ready": settings.sec_ready, "t212": bool(settings.t212_key),
             "bargo_key": bool(settings.bargo_key), "credit": congress.ATTRIBUTION}
+
+
+@app.get("/api/diag/prices", dependencies=[Depends(auth)])
+async def diag_prices(sym: str = "SPY"):
+    """Which price sources answer from this server (needs the token; keys are blanked out)."""
+    out = {}
+    for name, url, params in [
+        ("yahoo", f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", {"range": "5d", "interval": "1d"}),
+        ("stooq", "https://stooq.com/q/d/l/", {"s": sym.lower() + ".us", "i": "d"}),
+        ("finnhub", "https://finnhub.io/api/v1/quote", {"symbol": sym, "token": settings.finnhub_key}),
+    ]:
+        try:
+            r = await net.get(url, params=params)
+            out[name] = {"ok": True, "status": r.status_code, "sample": _redact(r.text[:120])}
+        except Exception as e:
+            out[name] = {"ok": False, "error": _redact(str(e)[:200])}
+    return out
+
+
+def _redact(text: str) -> str:
+    """Never echo API keys back, even inside an error message that quotes the request URL."""
+    for secret in (settings.finnhub_key, settings.bargo_key, settings.t212_key, settings.t212_secret, settings.api_token):
+        if secret:
+            text = text.replace(secret, "***")
+    return re.sub(r"(token|apikey|api_key)=[^&\s]+", r"\1=***", text)
 
 
 @app.get("/api/feed", dependencies=[Depends(auth)])

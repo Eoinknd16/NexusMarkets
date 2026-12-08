@@ -47,8 +47,16 @@ async def get(url: str, headers: dict[str, str] | None = None, params: dict | No
             await asyncio.sleep(wait)
         _last_hit[host] = time.monotonic()
     r = await client().get(url, headers=_headers_for(host, headers), params=params)
-    r.raise_for_status()
+    if r.status_code >= 400:
+        # Say where it failed without the query string, which can hold API keys.
+        raise HttpError(r.status_code, f"HTTP {r.status_code} from {host}{urlparse(url).path}")
     return r
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 async def close() -> None:
