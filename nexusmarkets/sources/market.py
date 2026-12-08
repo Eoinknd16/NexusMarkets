@@ -96,13 +96,19 @@ async def _history(db, sym: str) -> dict | None:
         return hit
     if hit is not None and db.cache_get(key + ":fail", 15 * 60) is not None:
         return None
-    data = await _yahoo_history(sym)
-    if not data or not data.get("series"):
+    data = None
+    for name, fn in (("tiingo", _tiingo_history), ("yahoo", _yahoo_history), ("nasdaq", _nasdaq_history), ("stooq", _stooq_history)):
+        if name == "tiingo" and not settings.tiingo_key:
+            continue
         try:
-            data = await stooq_chart(sym, "5y")
+            data = await fn(sym)
         except Exception as e:
-            log.info("stooq chart %s: %r", sym, e)
+            log.info("%s history %s: %r", name, sym, e)
             data = None
+        if data and len(data.get("series") or []) >= 10:
+            data["source"] = name
+            break
+        data = None
     db.cache_put(key, data or {})
     if not data:
         db.cache_put(key + ":fail", 1)
@@ -156,6 +162,59 @@ async def chart(db, sym: str, rng: str = "2y", max_age: float = 0, live: bool = 
     trimmed = [p for p in series if p[0] >= cutoff] or series
     return {"price": price, "prev_close": prev, "currency": (hist or {}).get("currency") or "USD",
             "name": (hist or {}).get("name"), "series": trimmed, "quote_only": not hist}
+
+
+async def _stooq_history(sym: str) -> dict | None:
+    return await stooq_chart(sym, "5y")
+
+
+def parse_nasdaq(payload: dict) -> dict | None:
+    rows = (((payload or {}).get("data") or {}).get("tradesTable") or {}).get("rows") or []
+    series = []
+    for r in rows:
+        try:
+            m, d, y = r["date"].split("/")
+            series.append((f"{y}-{m}-{d}", float(r["close"].replace("$", "").replace(",", ""))))
+        except (KeyError, ValueError, AttributeError):
+            continue
+    series.sort()
+    if not series:
+        return None
+    return {"price": series[-1][1], "prev_close": series[-2][1] if len(series) > 1 else None,
+            "currency": "USD", "name": None, "series": series}
+
+
+async def _nasdaq_history(sym: str) -> dict | None:
+    """Nasdaq.com's public data (no key). It wants browser-like headers."""
+    today = dt.date.today()
+    r = await net.get(f"https://api.nasdaq.com/api/quote/{sym.upper()}/historical", headers={
+        "Accept": "application/json, text/plain, */*", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/",
+    }, params={"assetclass": "stocks", "fromdate": (today - dt.timedelta(days=5 * 366)).isoformat(),
+               "todate": today.isoformat(), "limit": 9999})
+    data = parse_nasdaq(r.json())
+    if not data:  # ETFs live under a different asset class
+        r = await net.get(f"https://api.nasdaq.com/api/quote/{sym.upper()}/historical", headers={
+            "Accept": "application/json, text/plain, */*", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/",
+        }, params={"assetclass": "etf", "fromdate": (today - dt.timedelta(days=5 * 366)).isoformat(),
+                   "todate": today.isoformat(), "limit": 9999})
+        data = parse_nasdaq(r.json())
+    return data
+
+
+def parse_tiingo(rows: list) -> dict | None:
+    series = [(r["date"][:10], float(r.get("adjClose") or r["close"])) for r in rows or [] if r.get("date") and (r.get("adjClose") or r.get("close"))]
+    if not series:
+        return None
+    return {"price": series[-1][1], "prev_close": series[-2][1] if len(series) > 1 else None,
+            "currency": "USD", "name": None, "series": series}
+
+
+async def _tiingo_history(sym: str) -> dict | None:
+    """Tiingo end-of-day prices (free key, 1,000 requests a day): made for this, works from servers."""
+    start = (dt.date.today() - dt.timedelta(days=5 * 366)).isoformat()
+    r = await net.get(f"https://api.tiingo.com/tiingo/daily/{sym.lower().replace('.', '-')}/prices",
+                      params={"startDate": start, "token": settings.tiingo_key})
+    return parse_tiingo(r.json())
 
 
 def parse_stooq(csv_text: str, rng: str = "2y") -> dict | None:
