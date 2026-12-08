@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -61,6 +61,7 @@ async def lifespan(app: FastAPI):
     db = Db(settings.db_path)
     journal.ensure(db)
     picksmod.ensure(db)
+    watchmod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -76,6 +77,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
     tasks.append(loop("screen", screenmod.run, 15, 7 * 60))
+    tasks.append(loop("watch", watchmod.run, 30, 3 * 60))
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
@@ -226,6 +228,33 @@ async def set_picks_settings(p: PicksSettingsIn):
     return picks_settings_now()
 
 
+class WatchIn(BaseModel):
+    ticker: str = Field(min_length=1, max_length=12)
+    note: str | None = Field(default=None, max_length=500)
+
+
+@app.get("/api/watchlist", dependencies=[Depends(auth)])
+async def watchlist():
+    return await watchmod.listing(get_db())
+
+
+@app.post("/api/watchlist", dependencies=[Depends(auth)])
+async def watch_add(w: WatchIn):
+    return await watchmod.add(get_db(), w.ticker, w.note)
+
+
+@app.delete("/api/watchlist/{ticker}", dependencies=[Depends(auth)])
+async def watch_remove(ticker: str):
+    if not watchmod.remove(get_db(), ticker):
+        raise HTTPException(404, "Not on the watchlist")
+    return {"ok": True}
+
+
+@app.get("/api/watchlist/alerts", dependencies=[Depends(auth)])
+async def watch_alerts(since: float = 0):
+    return {"alerts": watchmod.alerts_since(get_db(), since), "now": time.time()}
+
+
 @app.get("/api/screen", dependencies=[Depends(auth)])
 async def screen_results():
     raw = get_db().get_kv("screen_json")
@@ -233,10 +262,14 @@ async def screen_results():
 
 
 @app.get("/api/quotes", dependencies=[Depends(auth)])
-async def quotes(symbols: str = "", holdings: bool = False):
+async def quotes(symbols: str = "", holdings: bool = False, watch: bool = False):
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     if syms:
         get_db().set_kv("watchlist", ",".join(syms))  # the market-wide screen includes your watchlist
+    if watch:
+        for t in watchmod.tickers(get_db()):
+            if t not in syms:
+                syms.append(t)
     if holdings:
         _, open_lots, _ = journal.match_fifo(journal.all_trades(get_db()))
         for lot in open_lots:
