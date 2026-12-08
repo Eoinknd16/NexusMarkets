@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
@@ -44,46 +45,117 @@ def close_on(series: list[tuple[str, float]], day: str | None) -> float | None:
     return None
 
 
-async def chart(db, sym: str, rng: str = "2y", max_age: float = 30 * 60) -> dict | None:
-    key = f"chart:{sym}:{rng}"
-    hit = db.cache_get(key, max_age)
-    if hit is not None and (hit or db.cache_get(key + ":fail", 120) is not None):
-        return hit or None
-    data = None
-    for host in ("query1", "query2"):
+_yahoo_blocked_until = 0.0
+_crumb: str | None = None
+
+
+async def _yahoo_crumb() -> str | None:
+    """Yahoo wants the cookie + 'crumb' a browser gets; servers without one get 401/429 much sooner."""
+    global _crumb
+    if _crumb:
+        return _crumb
+    c = net.client()
+    try:
+        await c.get("https://fc.yahoo.com", headers={"User-Agent": net.BROWSER_UA}, timeout=10.0)
+        r = await c.get("https://query1.finance.yahoo.com/v1/test/getcrumb", headers={"User-Agent": net.BROWSER_UA}, timeout=10.0)
+        if r.status_code == 200 and r.text and "<" not in r.text and len(r.text) < 40:
+            _crumb = r.text.strip()
+    except Exception as e:
+        log.info("yahoo crumb: %r", e)
+    return _crumb
+
+
+async def _yahoo_history(sym: str) -> dict | None:
+    global _yahoo_blocked_until, _crumb
+    if time.time() < _yahoo_blocked_until:
+        return None
+    params = {"range": "5y", "interval": "1d"}
+    crumb = await _yahoo_crumb()
+    if crumb:
+        params["crumb"] = crumb
+    try:
+        r = await net.get(f"https://query2.finance.yahoo.com/v8/finance/chart/{yahoo_symbol(sym)}", params=params)
+        return parse_chart(r.json())
+    except net.HttpError as e:
+        if e.status == 429:
+            _yahoo_blocked_until = time.time() + 15 * 60  # back off; Finnhub covers live prices meanwhile
+            log.warning("yahoo rate limit: pausing price history for 15 minutes")
+        elif e.status in (401, 403):
+            _crumb = None
+        log.info("yahoo chart %s: %s", sym, e)
+    except Exception as e:
+        log.info("yahoo chart %s: %r", sym, e)
+    return None
+
+
+async def _history(db, sym: str) -> dict | None:
+    """Up to 5 years of daily closes. Kept for 12 hours (history doesn't change), failures for 15 minutes."""
+    key = f"hist:{sym}"
+    hit = db.cache_get(key, 12 * 3600)
+    if hit:
+        return hit
+    if hit is not None and db.cache_get(key + ":fail", 15 * 60) is not None:
+        return None
+    data = await _yahoo_history(sym)
+    if not data or not data.get("series"):
         try:
-            r = await net.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{yahoo_symbol(sym)}",
-                              params={"range": rng, "interval": "1d"})
-            data = parse_chart(r.json())
-            if data and data["series"]:
-                break
+            data = await stooq_chart(sym, "5y")
         except Exception as e:
-            log.info("yahoo chart %s (%s): %s", sym, host, e)
-    if not data or not data["series"]:
-        # Yahoo sometimes refuses cloud servers; Stooq's free daily CSV is the fallback.
-        try:
-            data = await stooq_chart(sym, rng)
-        except Exception as e:
-            log.info("stooq chart %s: %s", sym, e)
+            log.info("stooq chart %s: %r", sym, e)
             data = None
-    if not data and settings.finnhub_key:
-        # Last resort: Finnhub's live quote (no history on the free plan, but at least a price).
-        try:
-            q = (await net.get("https://finnhub.io/api/v1/quote", params={"symbol": sym.upper(), "token": settings.finnhub_key})).json()
-            if q.get("c"):
-                today = dt.date.today().isoformat()
-                yday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
-                data = {"price": q["c"], "prev_close": q.get("pc"), "currency": "USD", "name": None,
-                        "series": [(yday, q.get("pc") or q["c"]), (today, q["c"])], "quote_only": True}
-        except Exception as e:
-            log.info("finnhub quote %s: %s", sym, e)
-    if not data:
-        log.warning("no price for %s from Yahoo, Stooq or Finnhub", sym)
-    # Failures are only remembered for 2 minutes so a blip doesn't blank prices for half an hour.
     db.cache_put(key, data or {})
     if not data:
         db.cache_put(key + ":fail", 1)
     return data
+
+
+async def _live(db, sym: str) -> dict | None:
+    """Live quote from Finnhub (60 calls/minute on the free plan), kept for 2 minutes."""
+    if not settings.finnhub_key:
+        return None
+    key = f"live:{sym}"
+    hit = db.cache_get(key, 120)
+    if hit is not None:
+        return hit or None
+    q = None
+    try:
+        r = (await net.get("https://finnhub.io/api/v1/quote", params={"symbol": sym.upper(), "token": settings.finnhub_key})).json()
+        if r.get("c"):
+            q = {"price": r["c"], "prev_close": r.get("pc"), "at": r.get("t")}
+    except Exception as e:
+        log.info("finnhub quote %s: %s", sym, e)
+    db.cache_put(key, q or {})
+    return q
+
+
+async def chart(db, sym: str, rng: str = "2y", max_age: float = 0, live: bool = True) -> dict | None:
+    """Daily closes for the range plus an up-to-date price. History from Yahoo (or Stooq),
+    live price from Finnhub when there's a key. [max_age] is kept for older callers."""
+    sym = sym.upper()
+    hist = await _history(db, sym)
+    live = await _live(db, sym) if (live or not hist) else None
+    if not hist and not live:
+        log.warning("no price for %s (Yahoo/Stooq history and Finnhub quote all failed)", sym)
+        return None
+    series = [tuple(p) for p in (hist or {}).get("series", [])]
+    today = dt.date.today().isoformat()
+    if live:
+        price, prev = live["price"], live.get("prev_close")
+        if series and series[-1][0] == today:
+            series[-1] = (today, price)
+        elif series:
+            series.append((today, price))
+        else:
+            yday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+            series = [(yday, prev or price), (today, price)]
+    else:
+        price = hist.get("price") or (series[-1][1] if series else None)
+        prev = series[-2][1] if len(series) >= 2 else hist.get("prev_close")
+    years = {"1y": 1, "2y": 2, "5y": 5}.get(rng, 2)
+    cutoff = (dt.date.today() - dt.timedelta(days=366 * years)).isoformat()
+    trimmed = [p for p in series if p[0] >= cutoff] or series
+    return {"price": price, "prev_close": prev, "currency": (hist or {}).get("currency") or "USD",
+            "name": (hist or {}).get("name"), "series": trimmed, "quote_only": not hist}
 
 
 def parse_stooq(csv_text: str, rng: str = "2y") -> dict | None:
@@ -158,7 +230,7 @@ async def performance_since(db, sym: str | None, day: str | None) -> dict | None
     """% move from the close on `day` to now."""
     if not sym or not day:
         return None
-    c = await chart(db, sym)
+    c = await chart(db, sym, live=False)  # feed rows: last close is plenty, saves Finnhub calls
     if not c:
         return None
     start = close_on(c["series"], day)

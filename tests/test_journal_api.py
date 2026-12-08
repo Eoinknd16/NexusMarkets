@@ -30,11 +30,20 @@ FAKE = {
 }
 
 
-async def fake_chart(db, sym, rng="2y", max_age=0):
+async def fake_chart(db, sym, rng="2y", max_age=0, live=True):
     s = FAKE.get(sym)
     return {"price": s[-1][1], "series": s, "currency": "USD", "name": sym, "prev_close": s[-2][1]} if s else None
 
-market.chart = fake_chart
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fake_prices(monkeypatch):
+    monkeypatch.setattr(market, "chart", fake_chart)
+
+
 H = {"Authorization": "Bearer secret"}
 
 

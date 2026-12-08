@@ -35,6 +35,7 @@ def parse_infotable(xml_text: str) -> dict[str, dict]:
     """13F information table -> {cusip: {name, value, shares, put_call}} (summed across lines)."""
     xml_text = re.sub(r'\sxmlns(:\w+)?="[^"]+"', "", xml_text)
     xml_text = re.sub(r"<(/?)\w+:", r"<\1", xml_text)  # drop ns prefixes like <ns1:infoTable>
+    xml_text = re.sub(r'\s[\w.-]+:[\w.-]+="[^"]*"', "", xml_text)  # and prefixed attributes like xsi:schemaLocation
     root = ET.fromstring(xml_text)
     out: dict[str, dict] = {}
     for it in root.iter("infoTable"):
