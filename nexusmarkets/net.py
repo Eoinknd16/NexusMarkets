@@ -46,7 +46,10 @@ async def get(url: str, headers: dict[str, str] | None = None, params: dict | No
         if wait > 0:
             await asyncio.sleep(wait)
         _last_hit[host] = time.monotonic()
-    r = await client().get(url, headers=_headers_for(host, headers), params=params)
+    # Price/quote sites get a short timeout so one that ignores us doesn't hold everything up.
+    fast = any(h in host for h in ("yahoo.com", "stooq.com", "finnhub.io"))
+    r = await client().get(url, headers=_headers_for(host, headers), params=params,
+                           timeout=10.0 if fast else httpx.USE_CLIENT_DEFAULT)
     if r.status_code >= 400:
         # Say where it failed without the query string, which can hold API keys.
         raise HttpError(r.status_code, f"HTTP {r.status_code} from {host}{urlparse(url).path}")

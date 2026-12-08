@@ -49,7 +49,10 @@ async def loop(name: str, fn, minutes: int, delay: float = 0) -> None:
     await asyncio.sleep(delay)
     while True:
         await run_job(name, fn)
-        await asyncio.sleep(max(1, minutes) * 60)
+        wait = max(1, minutes)
+        if not status.get(name, {}).get("ok", True):
+            wait = min(wait, 10)  # failed (rate limit, site down): try again soon, not tomorrow
+        await asyncio.sleep(wait * 60)
 
 
 @asynccontextmanager
