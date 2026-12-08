@@ -63,14 +63,23 @@ location /markets/ {
     proxy_read_timeout 120s;
 }
 EOF
-  for F in $($SUDO grep -rlE "server_name[^;]*\b$DOMAIN\b" /etc/nginx/sites-enabled /etc/nginx/conf.d 2>/dev/null || true); do
-    FILE="$(readlink -f "$F")"; $SUDO cp "$FILE" "$BK/$(basename "$FILE").bak"
-    if python_edit nginx "$FILE" 2>/dev/null; then
-      if $SUDO nginx -t 2>/dev/null; then $SUDO systemctl reload nginx; PROXIED=1; break
-      else $SUDO cp "$BK/$(basename "$FILE").bak" "$FILE"; warn "nginx didn't accept the change to $FILE; put the old config back."; fi
-    fi
+  # Every file nginx actually loads (nginx.conf, sites-enabled, conf.d, anything included).
+  FILES="$($SUDO nginx -T 2>/dev/null | sed -n 's/^# configuration file \(.*\):$/\1/p' | sort -u \
+           | while read -r F; do $SUDO grep -qE "server_name[^;]*\b$DOMAIN\b" "$F" 2>/dev/null && echo "$F"; done || true)"
+  for MODE in nginx nginx-any; do   # an HTTPS block first; else the plain one
+    for F in $FILES; do
+      FILE="$(readlink -f "$F")"; $SUDO cp "$FILE" "$BK/$(basename "$FILE").bak"
+      if python_edit "$MODE" "$FILE" 2>/dev/null; then
+        if $SUDO nginx -t 2>/dev/null; then $SUDO systemctl reload nginx; PROXIED=1; break 2
+        else $SUDO cp "$BK/$(basename "$FILE").bak" "$FILE"; warn "nginx didn't accept the change to $FILE; put the old config back."; fi
+      fi
+    done
   done
-  [ "$PROXIED" = 1 ] || warn "Couldn't add it to an HTTPS nginx site for $DOMAIN."
+  if [ "$PROXIED" != 1 ]; then
+    warn "Couldn't find an nginx site for $DOMAIN. What nginx has loaded:"
+    $SUDO nginx -T 2>/dev/null | grep -E '^# configuration file|^\s*(server_name|listen|proxy_pass)\b' | sed 's/^/    /'
+    echo "  Docker containers using ports 80/443:"; $DOCKER ps --format '    {{.Names}}  {{.Ports}}' | grep -E ':(80|443)->' || echo "    none"
+  fi
 elif echo "$LISTENER" | grep -q caddy; then
   FILE=/etc/caddy/Caddyfile; $SUDO cp "$FILE" "$BK/$(basename "$FILE").bak"
   if python_edit caddy "$FILE" && $SUDO caddy validate --config "$FILE" --adapter caddyfile >/dev/null 2>&1; then $SUDO systemctl reload caddy; PROXIED=1
@@ -87,12 +96,19 @@ else
 fi
 
 TOKEN="$(grep '^API_TOKEN=' .env | cut -d= -f2)"
-if [ "$PROXIED" = 1 ] && curl -fs "https://$DOMAIN/markets/api/health" >/dev/null; then
+URL=""
+if [ "$PROXIED" = 1 ]; then
+  sleep 2
+  for U in "https://$DOMAIN/markets" "http://$DOMAIN/markets"; do
+    curl -fsk "$U/api/health" >/dev/null && { URL="$U"; break; }
+  done
+fi
+if [ -n "$URL" ]; then
   say "Done. In Nexus > Markets > settings:"
-  echo "  Server address: https://$DOMAIN/markets"
+  echo "  Server address: $URL"
   echo "  API token:      $TOKEN"
 else
-  say "The server is running, but https://$DOMAIN/markets isn't reachable yet."
+  say "The server is running, but $DOMAIN/markets isn't reachable yet."
   echo "  Copy everything above this line back to Claude to finish it off."
   echo "  API token: $TOKEN"
 fi

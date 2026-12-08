@@ -22,12 +22,12 @@ def block_end(text: str, open_brace: int) -> int:
     return -1
 
 
-def nginx(text: str, domain: str) -> str | None:
+def nginx(text: str, domain: str, any_listen: bool = False) -> str | None:
     for m in re.finditer(r"\bserver\s*\{", text):
         start = m.end() - 1
         end = block_end(text, start)
         block = text[start:end]
-        if not re.search(r"listen\s+[^;]*443", block):
+        if not any_listen and not re.search(r"listen\s+[^;]*443", block):
             continue
         sn = re.search(r"server_name[^;]*\b" + re.escape(domain) + r"\b[^;]*;", block)
         if not sn:
@@ -61,7 +61,10 @@ def main() -> int:
     text = open(path).read()
     if MARK in text:
         return 0
-    new = {"nginx": nginx, "caddy": caddy, "apache": apache}[kind](text, domain)
+    if kind == "nginx-any":  # no HTTPS block (e.g. HTTPS handled by Cloudflare in front): use the plain one
+        new = nginx(text, domain, any_listen=True)
+    else:
+        new = {"nginx": nginx, "caddy": caddy, "apache": apache}[kind](text, domain)
     if new is None:
         print(f"No HTTPS site for {domain} found in {path}", file=sys.stderr)
         return 1
