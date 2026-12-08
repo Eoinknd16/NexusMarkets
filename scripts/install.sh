@@ -100,7 +100,7 @@ URL=""
 if [ "$PROXIED" = 1 ]; then
   sleep 2
   for U in "https://$DOMAIN/markets" "http://$DOMAIN/markets"; do
-    curl -fsk "$U/api/health" >/dev/null && { URL="$U"; break; }
+    curl -fs "$U/api/health" >/dev/null && { URL="$U"; break; }
   done
 fi
 if [ -n "$URL" ]; then
