@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -60,6 +60,7 @@ async def lifespan(app: FastAPI):
     global db
     db = Db(settings.db_path)
     journal.ensure(db)
+    picksmod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -74,6 +75,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
+    tasks.append(loop("picks", picksmod.daily_job, 20, 6 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
     for t in running:
@@ -198,6 +200,13 @@ async def search(q: str):
     return {"results": reviewmod.search(q)}
 
 
+@app.get("/api/picks", dependencies=[Depends(auth)])
+async def picks():
+    raw = get_db().get_kv("picks_today")
+    today = json.loads(raw) if raw else {"day": None, "picks": [], "pending": True}
+    return {"today": today, "track": await picksmod.history(get_db())}
+
+
 @app.get("/api/quotes", dependencies=[Depends(auth)])
 async def quotes(symbols: str = "", holdings: bool = False):
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
@@ -218,7 +227,7 @@ async def signal_stats():
 @app.post("/api/refresh/{job}", dependencies=[Depends(auth)])
 async def refresh(job: str):
     jobs = {"congress": congress.collect, "insiders": insiders.collect, "funds": funds.collect,
-            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run, "enrich": enrichmod.run}
+            "trump": trump.collect, "t212": t212.refresh, "signal_stats": signals.run, "enrich": enrichmod.run, "picks": picksmod.build}
     if job not in jobs:
         raise HTTPException(404, "Unknown job")
     await run_job(job, jobs[job])
