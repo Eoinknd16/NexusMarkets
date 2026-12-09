@@ -46,6 +46,10 @@ class Settings:
     t212_key: str = field(default_factory=lambda: os.getenv("T212_API_KEY", ""))
     t212_secret: str = field(default_factory=lambda: os.getenv("T212_API_SECRET", ""))
     t212_env: str = field(default_factory=lambda: os.getenv("T212_ENV", "live"))
+    # Placing real orders stays off until you set TRADING_ENABLED=true in .env.
+    trading_enabled: bool = field(default_factory=lambda: _bool("TRADING_ENABLED", False))
+    # Optional ceiling per order, in your T212 account currency. 0 = no limit.
+    max_order_value: float = field(default_factory=lambda: float(os.getenv("MAX_ORDER_VALUE", "0") or 0))
 
     funds: list[tuple[str, str]] = field(default_factory=lambda: [
         (p.split("|")[0].strip(), p.split("|")[1].strip().zfill(10))

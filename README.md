@@ -60,7 +60,8 @@ nano .env
 - `API_TOKEN`: make one with `openssl rand -hex 24` and paste it in. Nexus needs this too.
 - `SEC_USER_AGENT`: your name and email, e.g. `Eoin Kennedy you@example.com`. SEC blocks anonymous tools, so insiders and funds won't load without it.
 - `BARGO_API_KEY` (recommended): free at <https://www.bargo.ai/free-apis/dash>. Without it you get 100 Congress trades a day; with it, 1,000.
-- `T212_API_KEY` / `T212_API_SECRET` (optional): in the Trading 212 app, go to Settings > API (Beta) and generate a key. Give it **read access to instrument metadata only**. Leave order permissions off. This only lets the server check whether a stock is on T212.
+- `T212_API_KEY` / `T212_API_SECRET` (optional): in the Trading 212 app, go to Settings > API (Beta) and generate a key with read access to instrument metadata, account data, portfolio and order history. It shows whether a stock is on T212 and your real portfolio.
+- `TRADING_ENABLED` (default `false`): set to `true`, with a key that has order-execution permission, to buy and sell from the app. Each order is checked by the server (`/api/orders/preview`), reviewed on the phone, confirmed with fingerprint or PIN, and sent once (`/api/orders/confirm`; a review can't be sent twice and expires after 2 minutes). A buy with a stop-loss gets a sell-stop order once it fills, and filled orders are logged in the journal as real trades. `MAX_ORDER_VALUE` optionally caps each order. Set `T212_ENV=demo` to try it on T212's practice account first.
 
 Save with Ctrl+O, Enter, Ctrl+X.
 

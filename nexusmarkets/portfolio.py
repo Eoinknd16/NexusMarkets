@@ -211,7 +211,7 @@ async def real(db) -> dict:
     except net.HttpError as e:
         if e.status in (401, 403):
             return {"kind": "real", "error": "Your Trading 212 key can't read your account yet. In the T212 app, make a key with "
-                                             "read access to account data and portfolio (leave order permissions off), then put it in the server's .env."}
+                                             "read access to account data and portfolio, then put it in the server's .env."}
         if e.status == 429:
             return {"kind": "real", "error": "Trading 212 asked us to slow down. Try again in a minute."}
         return {"kind": "real", "error": f"Trading 212 error: {e}"}
