@@ -23,6 +23,9 @@ from .sources import market
 log = logging.getLogger(__name__)
 MAX_PICKS = 5
 MIN_SCORE = 60
+# Bump when scoring changes: a saved list built under older rules (or another style) is rebuilt at once,
+# so the score on a pick always matches what the stock page shows.
+RULES_VERSION = 3
 # How often the list is rebuilt (set from the app). Hourly / 4-hourly only run on weekdays while the
 # US market is open (13:30-21:00 UTC, from 13:00 to catch the open): nothing changes outside it.
 INTERVALS = {"hourly": 3600, "4h": 4 * 3600, "daily": 86400, "weekly": 7 * 86400}
@@ -126,7 +129,7 @@ async def build(db, day: str | None = None) -> dict:
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
     out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time(),
            "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals),
-           "style": st, "style_label": screen.STYLE_LABELS[st],
+           "style": st, "style_label": screen.STYLE_LABELS[st], "rules": RULES_VERSION,
            "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day")}
     db.set_kv("picks_today", json.dumps(out))
     log.info("picks %s: %d of %d", day, len(chosen), len(cands))
@@ -175,9 +178,19 @@ async def daily_job(db) -> list:
     """Runs every 10 minutes; rebuilds the list when the chosen interval says so."""
     now = dt.datetime.now(dt.timezone.utc)
     last = json.loads(db.get_kv("picks_today") or "{}")
-    if is_due(now, interval(db), last):
+    stale = last and (last.get("rules") != RULES_VERSION or last.get("style") != style(db))
+    if stale or is_due(now, interval(db), last):
         await build(db, now.date().isoformat())
     return []
+
+
+def todays_pick(db, sym: str) -> dict | None:
+    """The saved pick for this stock in the current list, so the stock page can explain a score that has moved since."""
+    last = json.loads(db.get_kv("picks_today") or "{}")
+    for p in last.get("picks", []):
+        if p["ticker"].upper() == sym.upper():
+            return {"day": last.get("day"), "score": p["score"], "built_at": last.get("built_at"), "style": last.get("style")}
+    return None
 
 
 async def history(db, days: int = 120) -> dict:
