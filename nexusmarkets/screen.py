@@ -412,10 +412,13 @@ async def run(db, force: bool = False) -> list:
     total = len(syms)
     _progress(db, stage="numbers", total=total, numbers_started_at=dt.datetime.now().timestamp())
     results, missing, cached = [], 0, 0
+    # A forced scan fetches fresh numbers (anything over an hour old); the nightly one reuses today's
+    # numbers so a scan interrupted by a restart picks up where it stopped.
+    fresh_for = 3600 if forced else 18 * 3600
     for i, (sym, u) in enumerate(syms.items(), 1):
-        if db.cache_get(f"metric:{sym}", 18 * 3600) is not None:
+        if db.cache_get(f"metric:{sym}", fresh_for) is not None:
             cached += 1
-        m = await metrics(db, sym, 18 * 3600)
+        m = await metrics(db, sym, fresh_for)
         if i % 10 == 0 or i == total:
             _progress(db, done=i, cached=cached, missing=missing)
         if not m:
