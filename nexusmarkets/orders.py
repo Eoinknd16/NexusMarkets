@@ -21,7 +21,7 @@ import math
 import secrets
 import time
 
-from . import journal, net, portfolio
+from . import journal, net, portfolio, risk
 from .config import settings
 from .sources import market, t212
 
@@ -51,6 +51,9 @@ class OrderError(Exception):
 def ensure(db) -> None:
     with db.lock, db.conn:
         db.conn.executescript(SCHEMA)
+        cols = [r[1] for r in db.conn.execute("PRAGMA table_info(orders)").fetchall()]
+        if "group_id" not in cols:
+            db.conn.execute("ALTER TABLE orders ADD COLUMN group_id INTEGER")
 
 
 def _base() -> str:
@@ -138,8 +141,9 @@ async def preview(db, req: dict) -> dict:
             est_inst = qty * ref_price
             est_acct = portfolio.convert(est_inst, inst_cur, acct["currency"], rates)
             warnings.append(f"You hold {held:g} shares, so this sells all of them.")
-    if settings.max_order_value and est_acct and est_acct > settings.max_order_value:
-        raise OrderError(f"That's over your limit of {settings.max_order_value:,.0f} {acct['currency']} per order.")
+    limit = risk.settings(db)["max_order"]
+    if limit and est_acct and est_acct > limit:
+        raise OrderError(f"That's over your limit of {limit:,.0f} {acct['currency']} per order (Risk rules).")
 
     stop_loss = req.get("stop_loss")
     if stop_loss is not None:
@@ -162,7 +166,7 @@ async def preview(db, req: dict) -> dict:
         "time_validity": "GOOD_TILL_CANCEL" if req.get("good_till_cancel") else "DAY",
         "stop_loss": stop_loss, "currency": inst_cur, "est_value": round(est_inst, 2),
         "account_currency": acct["currency"], "est_value_account": round(est_acct, 2) if est_acct is not None else None,
-        "cash": acct["cash"], "env": settings.t212_env, "warnings": warnings,
+        "cash": acct["cash"], "env": settings.t212_env, "warnings": warnings, "group_id": req.get("group_id"),
     }
     if stop_loss and est_acct:
         body["max_loss_account"] = round(est_acct * (1 - stop_loss / ref_price), 2)
@@ -229,10 +233,10 @@ async def confirm(db, pid: str) -> dict:
 def _log_order(db, b: dict, t212_id, status_: str, error: str | None = None, done: int = 0) -> int:
     with db.lock, db.conn:
         cur = db.conn.execute(
-            "INSERT INTO orders(t212_id,ticker,t212_ticker,side,type,quantity,limit_price,stop_price,stop_loss,currency,status,error,created_at,done) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO orders(t212_id,ticker,t212_ticker,side,type,quantity,limit_price,stop_price,stop_loss,currency,status,error,created_at,done,group_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (t212_id, b["ticker"], b["t212_ticker"], b["side"], b["type"], b["quantity"], b.get("limit_price"), b.get("stop_price"),
-             b.get("stop_loss"), b.get("currency"), status_, error, time.time(), done))
+             b.get("stop_loss"), b.get("currency"), status_, error, time.time(), done, b.get("group_id")))
         return cur.lastrowid
 
 
@@ -307,6 +311,7 @@ async def follow(db) -> list:
             upd["journal_id"] = journal.add(db, {
                 "ticker": o["ticker"], "side": o["side"], "qty": f["filled_quantity"], "price": f["fill_price"],
                 "currency": o["currency"], "traded_on": dt.date.today().isoformat(), "kind": "real",
+                "group_id": o.get("group_id"), "stop": o.get("stop_loss"),
                 "note": f"Placed from Nexus (T212 order {o['t212_id']})"})
             if o["side"] == "buy" and o["stop_loss"]:
                 try:
@@ -320,3 +325,39 @@ async def follow(db) -> list:
         with db.lock, db.conn:
             db.conn.execute(f"UPDATE orders SET {sets} WHERE id=?", (*upd.values(), o["id"]))
     return []
+
+
+# ---- several orders at once (groups) ---------------------------------------------------------------------
+
+async def preview_batch(db, items: list[dict], group_id: int | None = None) -> dict:
+    """Checks every order of a group; one review screen and one fingerprint for all of them."""
+    previews, errors = [], []
+    for it in items:
+        try:
+            previews.append(await preview(db, {**it, "group_id": group_id}))
+        except OrderError as e:
+            errors.append({"ticker": it.get("ticker"), "error": str(e)})
+    buys = sum(p["est_value_account"] or 0 for p in previews if p["side"] == "buy")
+    sells = sum(p["est_value_account"] or 0 for p in previews if p["side"] == "sell")
+    cash = previews[0]["cash"] if previews else None
+    warnings = []
+    if cash is not None and buys - sells > cash:
+        warnings.append(f"Together these buys need about {buys - sells:,.0f}, more than the {cash:,.0f} cash available: some may be rejected.")
+    bid = secrets.token_urlsafe(12)
+    db.set_kv(f"order_batch:{bid}", json.dumps({"ids": [p["preview_id"] for p in previews], "at": time.time()}))
+    return {"batch_id": bid, "previews": previews, "errors": errors, "buy_total": round(buys, 2), "sell_total": round(sells, 2),
+            "currency": previews[0]["account_currency"] if previews else None, "warnings": warnings, "expires_in": PREVIEW_TTL}
+
+
+async def confirm_batch(db, batch_id: str) -> dict:
+    raw = db.get_kv(f"order_batch:{batch_id}")
+    if not raw:
+        raise OrderError("That group order wasn't found. Review it again.")
+    db.set_kv(f"order_batch:{batch_id}", "")
+    results = []
+    for pid in json.loads(raw)["ids"]:
+        try:
+            results.append({"ok": True, **(await confirm(db, pid))})
+        except OrderError as e:
+            results.append({"ok": False, "error": str(e)})
+    return {"results": results, "sent": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"])}

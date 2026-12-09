@@ -111,9 +111,9 @@ async def universe(db) -> list[dict]:
     return rows
 
 
-async def metrics(db, sym: str) -> dict | None:
+async def metrics(db, sym: str, max_age: float = 86400) -> dict | None:
     key = f"metric:{sym}"
-    hit = db.cache_get(key, 86400)
+    hit = db.cache_get(key, max_age)
     if hit is not None:
         return hit or None
     m = None
@@ -313,41 +313,118 @@ def screen_score(m: dict, style: str = "quality", price: float | None = None) ->
     return max(0, min(100, s.total)), s.why
 
 
+SCAN_HOURS = 5  # start this long before the "ready by" time
+SCAN_VERSION = 3  # 3: every US stock on Trading 212
+
+
+def tz():
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(settings.timezone)
+    except Exception:
+        return dt.timezone.utc
+
+
+def ready_by(db) -> str:
+    v = db.get_kv("scan_ready_by") or "08:00"
+    try:
+        h, m = (int(x) for x in v.split(":"))
+        return f"{h:02d}:{m:02d}"
+    except ValueError:
+        return "08:00"
+
+
+def start_time(db, day: dt.date) -> dt.datetime:
+    h, m = (int(x) for x in ready_by(db).split(":"))
+    return dt.datetime.combine(day, dt.time(h, m), tz()) - dt.timedelta(hours=SCAN_HOURS)
+
+
+def next_start(db, now: dt.datetime | None = None) -> dt.datetime:
+    now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(tz())
+    last = json.loads(db.get_kv("screen_json") or "{}")
+    done_today = last.get("day") == now.date().isoformat() and last.get("v") == SCAN_VERSION
+    today_start = start_time(db, now.date())
+    if not done_today:
+        return max(today_start, now)
+    return start_time(db, now.date() + dt.timedelta(days=1))
+
+
+def progress(db) -> dict:
+    p = json.loads(db.get_kv("scan_progress") or "{}")
+    if p.get("running") and dt.datetime.now().timestamp() - p.get("updated_at", 0) > 900:
+        p["running"] = False  # the server restarted mid-scan; it resumes at the next check
+        p["interrupted"] = True
+    if p.get("running") and p.get("stage") == "numbers" and p.get("done") and p.get("total"):
+        per = (dt.datetime.now().timestamp() - p["numbers_started_at"]) / max(1, p["done"] - p.get("cached", 0))
+        left = (p["total"] - p["done"]) * per
+        p["eta_s"] = round(left + 600)  # + scoring and reviewing the shortlists
+    return p
+
+
+def _progress(db, **kw) -> None:
+    p = json.loads(db.get_kv("scan_progress") or "{}")
+    p.update(kw, updated_at=dt.datetime.now().timestamp())
+    db.set_kv("scan_progress", json.dumps(p))
+
+
+async def us_universe(db) -> list[dict]:
+    """Every US stock on Trading 212 that actually trades: listed on Nasdaq's stock list (NYSE, Nasdaq,
+    NYSE American), at least $0.50 and $200k traded a day. Without a T212 key: the old lists."""
+    listed = {r["symbol"]: r for r in await _all_listed(db)}
+    with db.lock:
+        on_t212 = [r["symbol"] for r in db.conn.execute(
+            "SELECT DISTINCT symbol FROM t212 WHERE ticker LIKE '%\\_US\\_EQ' ESCAPE '\\' AND type='STOCK'").fetchall()]
+    if on_t212 and listed:
+        return [listed[s] for s in on_t212 if s in listed and listed[s]["dollar_volume"] >= 2e5]
+    rows = {u["symbol"]: u for u in await broad_universe(db)}
+    for u in await small_universe(db):
+        rows.setdefault(u["symbol"], u)
+    return list(rows.values())
+
+
 async def run(db, force: bool = False) -> list:
-    """Daily, from 10:30 UTC so it's done before picks are built at 12:00. Resumes from cache if interrupted."""
+    """The nightly full scan: company numbers for every US stock on T212, scored for every style, then the
+    picks for every style rebuilt. Starts SCAN_HOURS before your "ready by" time (default 03:00 for 08:00).
+    Resumes from cache if the server restarts."""
     if not settings.finnhub_key:
         return []
     now = dt.datetime.now(dt.timezone.utc)
+    local = now.astimezone(tz())
     last = json.loads(db.get_kv("screen_json") or "{}")
-    # Old-format screens, or ones missing a style, get redone.
-    done_today = (last.get("day") == now.date().isoformat() and all(st in (last.get("tops") or {}) for st in STYLES)
-                  and last.get("v") == SCREEN_VERSION)
-    if not force and (done_today or (now.hour, now.minute) < (10, 30)):
+    forced = force or db.get_kv("scan_force") == "1"
+    done_today = (last.get("day") == local.date().isoformat() and last.get("v") == SCAN_VERSION
+                  and all(st in (last.get("tops") or {}) for st in STYLES))
+    if not forced and (done_today or local < start_time(db, local.date())):
         return []
-    syms = {u["symbol"]: u for u in await universe(db)}
-    for u in await broad_universe(db):
+    db.set_kv("scan_force", "0")
+    started = now.timestamp()
+    _progress(db, running=True, stage="list", done=0, total=0, cached=0, started_at=started, forced=forced, missing=0)
+    syms = {u["symbol"]: dict(u) for u in await us_universe(db)}
+    for u in await universe(db):  # the S&P 500 always, even if a listing was missed
         syms.setdefault(u["symbol"], u)
-        syms[u["symbol"]]["price"] = u.get("price")
-    small = set()
-    for u in await small_universe(db):
-        if u["symbol"] not in syms:
-            small.add(u["symbol"])
-            syms[u["symbol"]] = dict(u, small=True)
     extra = [r["ticker"] for r in db.query("SELECT DISTINCT ticker FROM events WHERE ticker IS NOT NULL AND COALESCE(disclosed_on, traded_on, '') >= ?",
                                          ((now.date() - dt.timedelta(days=30)).isoformat(),))]
-    extra += [t["ticker"] for t in journal.all_trades(db)]
+    extra += [t["ticker"] for t in journal.all_trades(db, include_archived=True)]
     extra += [s.strip().upper() for s in (db.get_kv("watchlist") or "").split(",") if s.strip()]
     for t in extra:
-        syms.setdefault(t, {"symbol": t, "name": None, "sector": None})
-    results = []
-    for sym, u in syms.items():
-        m = await metrics(db, sym)
+        if t and "." not in t:
+            syms.setdefault(t, {"symbol": t, "name": None, "sector": None})
+    total = len(syms)
+    _progress(db, stage="numbers", total=total, numbers_started_at=dt.datetime.now().timestamp())
+    results, missing, cached = [], 0, 0
+    for i, (sym, u) in enumerate(syms.items(), 1):
+        if db.cache_get(f"metric:{sym}", 18 * 3600) is not None:
+            cached += 1
+        m = await metrics(db, sym, 18 * 3600)
+        if i % 10 == 0 or i == total:
+            _progress(db, done=i, cached=cached, missing=missing)
         if not m:
+            missing += 1
             continue
         mc = m.get("marketCapitalization")  # Finnhub reports $ millions
         price = u.get("price")
-        tiny = u.get("small") or (mc is not None and mc < 300) or (price is not None and price < 3)
-        if tiny and (mc is None or mc < 30):
+        tiny = (mc is not None and mc < 300) or (price is not None and price < 3)
+        if mc is not None and mc < 30:
             continue
         row = {"ticker": sym, "name": u.get("name"), "sector": u.get("sector"), "price": price}
         for st in STYLES:
@@ -357,16 +434,20 @@ async def run(db, force: bool = False) -> list:
             sc, why = screen_score(m, st, price)
             row[st] = {"score": sc, "reasons": why[1:]}
         results.append(row)
+    _progress(db, stage="score")
     tops = {st: sorted(results, key=lambda r: -r[st]["score"])[:100] for st in STYLES}
-    db.set_kv("screen_json", json.dumps({"day": now.date().isoformat(), "count": len(results), "v": SCREEN_VERSION,
+    db.set_kv("screen_json", json.dumps({"day": local.date().isoformat(), "count": len(results), "v": SCAN_VERSION,
                                          "top": [dict(r, score=r["quality"]["score"], reasons=r["quality"]["reasons"]) for r in tops["quality"]],
-                                         "tops": tops}))
-    log.info("screen: %d stocks scored", len(results))
-    # If today's picks were built before this screen finished, rebuild them so they include it.
+                                         "tops": tops, "finished_at": dt.datetime.now().timestamp()}))
+    log.info("scan: %d stocks scored (%d without numbers)", len(results), missing)
+    _progress(db, stage="review")
     from . import picks
-    built = json.loads(db.get_kv("picks_all") or db.get_kv("picks_today") or "{}")
-    if built.get("day") == now.date().isoformat() and built.get("screen_day") != now.date().isoformat():
-        await picks.build(db, built["day"])
+    await picks.build(db, local.date().isoformat())
+    took = dt.datetime.now().timestamp() - started
+    _progress(db, running=False, stage="done", finished_at=dt.datetime.now().timestamp(), took_s=round(took), count=len(results),
+              missing=missing)
+    db.set_kv("scan_last", json.dumps({"finished_at": dt.datetime.now().timestamp(), "took_s": round(took), "count": len(results),
+                                       "universe": total, "missing": missing, "forced": forced}))
     return []
 
 

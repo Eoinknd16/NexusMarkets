@@ -46,6 +46,8 @@ class Settings:
     t212_key: str = field(default_factory=lambda: os.getenv("T212_API_KEY", ""))
     t212_secret: str = field(default_factory=lambda: os.getenv("T212_API_SECRET", ""))
     t212_env: str = field(default_factory=lambda: os.getenv("T212_ENV", "live"))
+    # Your time zone, for the nightly scan's "ready by" time.
+    timezone: str = field(default_factory=lambda: os.getenv("TIMEZONE", "Europe/Dublin"))
     # Placing real orders stays off until you set TRADING_ENABLED=true in .env.
     trading_enabled: bool = field(default_factory=lambda: _bool("TRADING_ENABLED", False))
     # Optional ceiling per order, in your T212 account currency. 0 = no limit.
