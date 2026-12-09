@@ -27,9 +27,24 @@ def current_style(db) -> str:
     return st if st in screen.STYLES else "swing"
 
 
+REVIEW_MAX_AGE = 20 * 3600  # a review from the picks run (or an earlier visit) is reused for this long
+
+
+def cached(db, sym: str, style: str | None = None) -> dict | None:
+    style = style if style in screen.STYLES else current_style(db)
+    return db.cache_get(f"review:{style}:{sym.upper().strip()}", REVIEW_MAX_AGE)
+
+
 async def review(db, sym: str, style: str | None = None) -> dict:
     sym = sym.upper().strip()
     style = style if style in screen.STYLES else current_style(db)
+    rv = await _review(db, sym, style)
+    rv["scored_at"] = dt.datetime.now().timestamp()
+    db.cache_put(f"review:{style}:{sym}", rv)
+    return rv
+
+
+async def _review(db, sym: str, style: str) -> dict:
     c = await company.company(db, sym)
     h = await company.health(db, sym)
     since = (dt.date.today() - dt.timedelta(days=90)).isoformat()

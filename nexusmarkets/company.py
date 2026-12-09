@@ -359,6 +359,13 @@ async def company(db, sym: str) -> dict:
     hit = db.cache_get(f"company:{sym}", 15 * 60)
     if hit:
         return hit
+    # Company details barely change in a day: reuse them (from the nightly picks run, say) and only refresh the price.
+    old = db.cache_get(f"company:{sym}", 12 * 3600)
+    if old:
+        chart = await _safe(market.chart(db, sym, "2y", max_age=600))
+        if chart:
+            old["quote"] = {k: chart.get(k) for k in ("price", "prev_close", "currency")}
+        return old
     await _safe(names.ensure_loaded(db))
     cik = names.index.cik.get(sym) or names.index.cik.get(sym.replace(".", "-"))
     out: dict = {"symbol": sym, "name": names.index.title.get(sym)}
