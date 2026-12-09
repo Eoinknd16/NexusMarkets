@@ -200,8 +200,13 @@ async def company(symbol: str):
 
 
 @app.get("/api/review/{symbol}", dependencies=[Depends(auth)])
-async def review(symbol: str):
-    rv = await reviewmod.review(get_db(), symbol)
+async def review(symbol: str, fresh: bool = False):
+    """The stock's Nexus review. Reuses the one from the latest picks run (or an earlier visit) so a pick opens
+    instantly with the same score; fresh=true re-scores with the latest prices and news."""
+    rv = None if fresh else reviewmod.cached(get_db(), symbol)
+    if rv is None:
+        rv = await reviewmod.review(get_db(), symbol)
+    rv = dict(rv)
     rv["pick"] = picksmod.todays_pick(get_db(), symbol)
     return rv
 
