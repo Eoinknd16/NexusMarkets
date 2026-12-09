@@ -14,7 +14,7 @@ BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 _client: httpx.AsyncClient | None = None
 _last_hit: dict[str, float] = {}
 _locks: dict[str, asyncio.Lock] = {}
-MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 1.05, "api.nasdaq.com": 0.5, "api.tiingo.com": 0.3}
+MIN_GAP = {"www.sec.gov": 0.15, "data.sec.gov": 0.15, "query2.finance.yahoo.com": 0.6, "finnhub.io": 1.05, "api.nasdaq.com": 0.5, "api.tiingo.com": 0.3, "live.trading212.com": 1.1, "demo.trading212.com": 1.1}
 
 
 def client() -> httpx.AsyncClient:
@@ -53,6 +53,27 @@ async def get(url: str, headers: dict[str, str] | None = None, params: dict | No
     if r.status_code >= 400:
         # Say where it failed without the query string, which can hold API keys.
         raise HttpError(r.status_code, f"HTTP {r.status_code} from {host}{urlparse(url).path}")
+    return r
+
+
+async def send(method: str, url: str, headers: dict[str, str] | None = None, json: dict | None = None) -> httpx.Response:
+    """POST/DELETE with the same spacing and error rules as get(). Never retried: order calls are not idempotent."""
+    host = urlparse(url).netloc
+    lock = _locks.setdefault(host, asyncio.Lock())
+    async with lock:
+        wait = _last_hit.get(host, 0) + MIN_GAP.get(host, 0) - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_hit[host] = time.monotonic()
+    r = await client().request(method, url, headers=_headers_for(host, headers), json=json, timeout=20.0)
+    if r.status_code >= 400:
+        detail = ""
+        try:
+            body = r.json()
+            detail = body.get("message") or body.get("code") or body.get("type") or "" if isinstance(body, dict) else ""
+        except Exception:
+            pass
+        raise HttpError(r.status_code, f"HTTP {r.status_code} from {host}{urlparse(url).path}" + (f": {detail}" if detail else ""))
     return r
 
 

@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, orders as ordersmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -63,6 +63,7 @@ async def lifespan(app: FastAPI):
     picksmod.ensure(db)
     watchmod.ensure(db)
     portfoliomod.ensure(db)
+    ordersmod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -81,6 +82,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("watch", watchmod.run, 30, 3 * 60))
     tasks.append(loop("portfolio", portfoliomod.daily, 60, 9 * 60))
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
+    tasks.append(loop("orders", ordersmod.follow, 2, 90))
     running = [asyncio.create_task(t) for t in tasks]
     yield
     for t in running:
@@ -319,6 +321,73 @@ async def refresh(job: str):
         raise HTTPException(404, "Unknown job")
     await run_job(job, jobs[job])
     return status[job]
+
+
+# ---- trading on Trading 212 -------------------------------------------------------------
+
+class OrderIn(BaseModel):
+    ticker: str = Field(min_length=1, max_length=12)
+    side: Literal["buy", "sell"]
+    type: Literal["market", "limit", "stop"] = "market"
+    amount: float = Field(gt=0)
+    amount_kind: Literal["value", "shares"] = "value"
+    limit_price: float | None = Field(default=None, gt=0)
+    stop_price: float | None = Field(default=None, gt=0)
+    stop_loss: float | None = Field(default=None, gt=0)
+    good_till_cancel: bool = False
+    things_to_know: list[str] = Field(default_factory=list, max_length=5)
+
+
+class ConfirmIn(BaseModel):
+    preview_id: str = Field(min_length=8, max_length=64)
+
+
+def _order_error(e: Exception) -> HTTPException:
+    return HTTPException(400, str(e))
+
+
+@app.get("/api/orders/status", dependencies=[Depends(auth)])
+async def orders_status():
+    return ordersmod.status()
+
+
+@app.post("/api/orders/preview", dependencies=[Depends(auth)])
+async def order_preview(o: OrderIn):
+    if o.type == "limit" and not o.limit_price:
+        raise HTTPException(400, "Set a limit price.")
+    if o.type == "stop" and not o.stop_price:
+        raise HTTPException(400, "Set a stop price.")
+    try:
+        return await ordersmod.preview(get_db(), o.model_dump())
+    except ordersmod.OrderError as e:
+        raise _order_error(e)
+
+
+@app.post("/api/orders/confirm", dependencies=[Depends(auth)])
+async def order_confirm(c: ConfirmIn):
+    try:
+        return await ordersmod.confirm(get_db(), c.preview_id)
+    except ordersmod.OrderError as e:
+        raise _order_error(e)
+
+
+@app.get("/api/orders", dependencies=[Depends(auth)])
+async def orders_list():
+    try:
+        open_ = await ordersmod.pending(get_db())
+        err = None
+    except Exception as e:
+        open_, err = [], _redact(str(e))
+    return {"open": open_, "recent": ordersmod.recent(get_db()), "error": err, **ordersmod.status()}
+
+
+@app.delete("/api/orders/{t212_id}", dependencies=[Depends(auth)])
+async def order_cancel(t212_id: int):
+    try:
+        await ordersmod.cancel(get_db(), t212_id)
+    except ordersmod.OrderError as e:
+        raise _order_error(e)
+    return {"ok": True}
 
 
 # ---- journal ---------------------------------------------------------------------------
