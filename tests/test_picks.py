@@ -132,14 +132,22 @@ def test_stale_list_is_rebuilt(tmp_path, monkeypatch):
     monkeypatch.setattr(picks, "build", fake_build)
     db.set_kv("picks_interval", "daily")
     today = dt.date.today().isoformat()
-    db.set_kv("picks_today", json.dumps({"day": today, "built_at": 1, "style": "swing", "rules": picks.RULES_VERSION,
-                                          "picks": [{"ticker": "MU", "score": 70}]}))
+    scored = [{"ticker": "MU", "score": 70, "ok": True, "why": "", "name": "Micron", "verdict": "v", "origin": "screen",
+               "price": 600, "plan": None, "reasons": []},
+              {"ticker": "LOW", "score": 55, "ok": True, "why": "", "name": "L", "verdict": "v", "origin": "screen",
+               "price": 10, "plan": None, "reasons": []}]
+    part = {"scored": scored, "considered": 2, "from_screen": 2, "from_signals": 0, "screen_has_style": True}
+    db.set_kv("picks_all", json.dumps({"day": today, "built_at": 1, "rules": picks.RULES_VERSION, "styles": {"swing": part}}))
     asyncio.run(picks.daily_job(db))
     assert built == []  # up to date
+    v = picks.view(db)
+    assert [p["ticker"] for p in v["picks"]] == ["MU"] and v["rejected"][0]["why"] == "score 55 under 60"
     assert picks.todays_pick(db, "mu")["score"] == 70
-    db.set_kv("picks_today", json.dumps({"day": today, "built_at": 1, "style": "growth", "picks": []}))
+    db.set_kv("picks_min_score", "50")
+    assert len(picks.view(db)["picks"]) == 2  # changing the bar is instant, no rebuild
+    db.set_kv("picks_style", "growth")
     asyncio.run(picks.daily_job(db))
-    assert len(built) == 1  # older rules / other style: rebuilt straight away
+    assert len(built) == 1  # no saved list for that style: rebuilt
 
 
 def test_spec_style_scores_jumpy_small_caps():

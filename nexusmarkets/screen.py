@@ -364,9 +364,9 @@ async def run(db, force: bool = False) -> list:
     log.info("screen: %d stocks scored", len(results))
     # If today's picks were built before this screen finished, rebuild them so they include it.
     from . import picks
-    today = json.loads(db.get_kv("picks_today") or "{}")
-    if today.get("day") == now.date().isoformat() and today.get("screen_day") != now.date().isoformat():
-        await picks.build(db, today["day"])
+    built = json.loads(db.get_kv("picks_all") or db.get_kv("picks_today") or "{}")
+    if built.get("day") == now.date().isoformat() and built.get("screen_day") != now.date().isoformat():
+        await picks.build(db, built["day"])
     return []
 
 

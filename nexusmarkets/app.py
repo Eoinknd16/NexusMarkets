@@ -210,16 +210,32 @@ async def search(q: str):
 
 
 @app.get("/api/picks", dependencies=[Depends(auth)])
-async def picks():
-    raw = get_db().get_kv("picks_today")
-    today = json.loads(raw) if raw else {"day": None, "picks": [], "pending": True}
-    return {"today": today, "track": await picksmod.history(get_db()), "settings": picks_settings_now()}
+async def picks(track: bool = True):
+    d = get_db()
+    today = picksmod.view(d) if d.get_kv("picks_all") else json.loads(d.get_kv("picks_today") or '{"day": null, "picks": [], "pending": true}')
+    out = {"today": today, "settings": picks_settings_now(), "progress": picksmod.progress(d)}
+    out["track"] = await picksmod.history(d) if track else None
+    return out
+
+
+@app.get("/api/picks/progress", dependencies=[Depends(auth)])
+async def picks_progress():
+    return picksmod.progress(get_db())
+
+
+@app.post("/api/picks/rebuild", dependencies=[Depends(auth)])
+async def picks_rebuild():
+    d = get_db()
+    if not picksmod.progress(d).get("running"):
+        picksmod._set_progress(d, running=True, done=0, total=0, started_at=time.time())
+        asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))
+    return picksmod.progress(d)
 
 
 def picks_settings_now() -> dict:
     d = get_db()
     every = picksmod.interval(d)
-    last = json.loads(d.get_kv("picks_today") or "{}")
+    last = json.loads(d.get_kv("picks_all") or d.get_kv("picks_today") or "{}")
     return {"interval": every, "options": picksmod.LABELS, "last_built": last.get("built_at"),
             "next_at": picksmod.next_run(dt.datetime.now(dt.timezone.utc), every, last),
             "style": picksmod.style(d), "styles": screenmod.STYLE_LABELS, "style_hints": screenmod.STYLE_HINTS,
@@ -249,7 +265,10 @@ async def set_picks_settings(p: PicksSettingsIn):
         d.set_kv("picks_min_score", str(p.min_score))
         changed = True
     if changed:
-        asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))  # rebuild with the new settings
+        if picksmod.is_stale(d) and not picksmod.progress(d).get("running"):
+            asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))  # no saved list for this style yet
+        else:
+            picksmod.view(d)  # every style is already scored: just re-filter
     return picks_settings_now()
 
 
