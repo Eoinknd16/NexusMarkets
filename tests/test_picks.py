@@ -116,3 +116,27 @@ def test_parse_screener():
         {"symbol": "PEN", "lastsale": "$1.20", "marketCap": "900000000", "volume": "9000000"},
         {"symbol": "XYZ^A", "lastsale": "$25", "marketCap": "9000000000", "volume": "900000"}]}})
     assert [r["symbol"] for r in rows] == ["ABC"] and rows[0]["price"] == 12.5
+
+
+def test_stale_list_is_rebuilt(tmp_path, monkeypatch):
+    import asyncio, json, datetime as dt
+    from nexusmarkets import picks
+    from nexusmarkets.db import Db
+    db = Db(str(tmp_path / "s.db"))
+    picks.ensure(db)
+    built = []
+
+    async def fake_build(db_, day=None):
+        built.append(day)
+        return {}
+    monkeypatch.setattr(picks, "build", fake_build)
+    db.set_kv("picks_interval", "daily")
+    today = dt.date.today().isoformat()
+    db.set_kv("picks_today", json.dumps({"day": today, "built_at": 1, "style": "swing", "rules": picks.RULES_VERSION,
+                                          "picks": [{"ticker": "MU", "score": 70}]}))
+    asyncio.run(picks.daily_job(db))
+    assert built == []  # up to date
+    assert picks.todays_pick(db, "mu")["score"] == 70
+    db.set_kv("picks_today", json.dumps({"day": today, "built_at": 1, "style": "growth", "picks": []}))
+    asyncio.run(picks.daily_job(db))
+    assert len(built) == 1  # older rules / other style: rebuilt straight away

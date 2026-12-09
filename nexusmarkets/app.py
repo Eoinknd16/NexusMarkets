@@ -197,7 +197,9 @@ async def company(symbol: str):
 
 @app.get("/api/review/{symbol}", dependencies=[Depends(auth)])
 async def review(symbol: str):
-    return await reviewmod.review(get_db(), symbol)
+    rv = await reviewmod.review(get_db(), symbol)
+    rv["pick"] = picksmod.todays_pick(get_db(), symbol)
+    return rv
 
 
 @app.get("/api/search", dependencies=[Depends(auth)])
