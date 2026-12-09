@@ -12,6 +12,7 @@ Not advice: it's a shortlist to paper-trade and check.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -25,7 +26,7 @@ MAX_PICKS = 5
 MIN_SCORE = 60
 # Bump when scoring changes: a saved list built under older rules (or another style) is rebuilt at once,
 # so the score on a pick always matches what the stock page shows.
-RULES_VERSION = 5
+RULES_VERSION = 6
 # How often the list is rebuilt (set from the app). Hourly / 4-hourly only run on weekdays while the
 # US market is open (13:30-21:00 UTC, from 13:00 to catch the open): nothing changes outside it.
 INTERVALS = {"hourly": 3600, "4h": 4 * 3600, "daily": 86400, "weekly": 7 * 86400}
@@ -114,10 +115,26 @@ def plan(st: str, price: float | None, beta: float | None) -> dict | None:
             "horizon": "years: check the business every quarter rather than the price"}
 
 
-async def build(db, day: str | None = None) -> dict:
-    day = day or dt.date.today().isoformat()
-    st = style(db)
-    floor, limit = min_score(db), max_picks(db)
+_build_lock = asyncio.Lock()
+
+
+def progress(db) -> dict:
+    p = json.loads(db.get_kv("picks_progress") or "{}")
+    if p.get("running") and time.time() - p.get("updated_at", 0) > 600:
+        p["running"] = False  # a build that died (server restart) doesn't count as running
+    if p.get("running") and p.get("done") and p.get("total"):
+        per = (time.time() - p["started_at"]) / p["done"]
+        p["eta_s"] = round(per * (p["total"] - p["done"]))
+    return p
+
+
+def _set_progress(db, **kw) -> None:
+    p = json.loads(db.get_kv("picks_progress") or "{}")
+    p.update(kw, updated_at=time.time())
+    db.set_kv("picks_progress", json.dumps(p))
+
+
+def _candidates(db, st: str) -> tuple[list[str], dict[str, str], int, int]:
     since = (dt.date.today() - dt.timedelta(days=30)).isoformat()
     from_signals = [r["ticker"] for r in db.query(
         "SELECT ticker, MAX(score) AS s FROM events WHERE ticker IS NOT NULL AND side IN ('buy','new','add') "
@@ -128,38 +145,87 @@ async def build(db, day: str | None = None) -> dict:
     origin = {t: "signal" for t in from_signals}
     for t in from_screen:
         origin[t] = "both" if t in origin else "screen"
-    cands = list(dict.fromkeys(from_signals + from_screen))
-    chosen, rejected = [], []
-    for sym in cands:
-        try:
-            rv = await review.review(db, sym, st)
-            c = await company.company(db, sym)
-        except Exception as e:
-            log.info("picks %s: %s", sym, e)
-            continue
-        ok, why = passes(rv, c, floor, st)
-        if ok:
+    return list(dict.fromkeys(from_signals + from_screen)), origin, len(from_screen), len(from_signals)
+
+
+async def build(db, day: str | None = None) -> dict:
+    """Scores the candidates for every style in one go, so switching style (or the score bar, or how many
+    picks) in the app is instant. Returns the list for the current settings."""
+    if _build_lock.locked():  # one build at a time; a second request just waits for it
+        async with _build_lock:
+            return view(db)
+    async with _build_lock:
+        return await _build(db, day)
+
+
+async def _build(db, day: str | None) -> dict:
+    day = day or dt.date.today().isoformat()
+    plans = {st: _candidates(db, st) for st in screen.STYLES}
+    total = sum(len(p[0]) for p in plans.values())
+    started = time.time()
+    _set_progress(db, running=True, done=0, total=total, started_at=started, style=None)
+    done = 0
+    all_out = {}
+    for st in screen.STYLES:
+        cands, origin, n_screen, n_signals = plans[st]
+        _set_progress(db, style=st)
+        scored = []
+        for sym in cands:
+            try:
+                rv = await review.review(db, sym, st)
+                c = await company.company(db, sym)
+            except Exception as e:
+                log.info("picks %s/%s: %s", st, sym, e)
+                rv = None
+            done += 1
+            if done % 3 == 0 or done == total:
+                _set_progress(db, done=done)
+            if not rv:
+                continue
+            ok, why = passes(rv, c, 0, st)  # the score bar is applied when the list is shown
             price = (c.get("quote") or {}).get("price")
             beta = (c.get("price_stats") or {}).get("beta")
-            chosen.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"], "origin": origin.get(sym),
-                           "price": price, "plan": plan(st, price, beta),
+            scored.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"],
+                           "origin": origin.get(sym), "price": price, "plan": plan(st, price, beta), "ok": ok, "why": why,
                            "reasons": [w for w in rv["breakdown"] if not w.startswith("+40")][:6]})
-        else:
-            rejected.append({"ticker": sym, "score": rv["score"], "why": why})
-    chosen.sort(key=lambda p: -p["score"])
-    chosen = chosen[:limit]
+        scored.sort(key=lambda p: -p["score"])
+        all_out[st] = {"scored": scored, "considered": len(cands), "from_screen": n_screen, "from_signals": n_signals,
+                       "screen_has_style": screen.has_style(db, st)}
+    db.set_kv("picks_all", json.dumps({"day": day, "built_at": time.time(), "rules": RULES_VERSION,
+                                       "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day"), "styles": all_out}))
+    out = view(db)
     with db.lock, db.conn:
-        for i, p in enumerate(chosen, 1):
+        for i, p in enumerate(out["picks"], 1):
             # One row per stock per day: the first time it's picked is the price its track record is judged from.
             db.conn.execute("INSERT OR IGNORE INTO picks(day,ticker,rank,score,price,verdict,reasons) VALUES(?,?,?,?,?,?,?)",
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
-    out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time(),
-           "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals),
-           "style": st, "style_label": screen.STYLE_LABELS[st], "rules": RULES_VERSION, "min_score": floor, "max_picks": limit,
-           "screen_has_style": screen.has_style(db, st),
-           "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day")}
+    _set_progress(db, running=False, done=total, finished_at=time.time(), took_s=round(time.time() - started))
+    log.info("picks %s: %d candidates scored for %d styles in %.0fs", day, total, len(all_out), time.time() - started)
+    return out
+
+
+def view(db) -> dict:
+    """Today's list for the current style, score bar and size, from the last build. Instant."""
+    data = json.loads(db.get_kv("picks_all") or "{}")
+    st, floor, limit = style(db), min_score(db), max_picks(db)
+    part = (data.get("styles") or {}).get(st)
+    if not part:
+        out = {"day": data.get("day"), "picks": [], "pending": True, "style": st, "style_label": screen.STYLE_LABELS[st],
+               "considered": 0, "rejected": []}
+        db.set_kv("picks_today", json.dumps(out))
+        return out
+    chosen, rejected = [], []
+    for p in part["scored"]:
+        why = p["why"] if not p["ok"] else (f"score {p['score']} under {floor}" if p["score"] < floor else "")
+        if why:
+            rejected.append({"ticker": p["ticker"], "score": p["score"], "why": why})
+        elif len(chosen) < limit:
+            chosen.append({k: v for k, v in p.items() if k not in ("ok", "why")})
+    out = {"day": data["day"], "picks": chosen, "considered": part["considered"], "rejected": rejected[:15],
+           "built_at": data["built_at"], "used_screen": part["from_screen"] > 0, "from_screen": part["from_screen"],
+           "from_signals": part["from_signals"], "style": st, "style_label": screen.STYLE_LABELS[st], "rules": data.get("rules"),
+           "min_score": floor, "max_picks": limit, "screen_has_style": part["screen_has_style"], "screen_day": data.get("screen_day")}
     db.set_kv("picks_today", json.dumps(out))
-    log.info("picks %s: %d of %d", day, len(chosen), len(cands))
     return out
 
 
@@ -201,15 +267,21 @@ def next_run(now: dt.datetime, every: str, last: dict) -> float | None:
     return None
 
 
+def is_stale(db) -> bool:
+    data = json.loads(db.get_kv("picks_all") or "{}")
+    if not data:
+        return bool(db.get_kv("picks_today"))  # an old single-style list: rebuild in the new format
+    part = (data.get("styles") or {}).get(style(db))
+    return (data.get("rules") != RULES_VERSION or part is None
+            # built before the market-wide screen had this style: redo once it has
+            or (part.get("screen_has_style") is False and screen.has_style(db, style(db))))
+
+
 async def daily_job(db) -> list:
-    """Runs every 10 minutes; rebuilds the list when the chosen interval says so."""
+    """Runs every 10 minutes; rebuilds the lists when the chosen interval says so."""
     now = dt.datetime.now(dt.timezone.utc)
-    last = json.loads(db.get_kv("picks_today") or "{}")
-    stale = last and (last.get("rules") != RULES_VERSION or last.get("style") != style(db)
-                      or last.get("min_score", MIN_SCORE) != min_score(db) or last.get("max_picks", MAX_PICKS) != max_picks(db)
-                      # built before the market-wide screen had this style: redo once it has
-                      or (last.get("screen_has_style") is False and screen.has_style(db, style(db))))
-    if stale or is_due(now, interval(db), last):
+    last = json.loads(db.get_kv("picks_all") or db.get_kv("picks_today") or "{}")
+    if is_stale(db) or is_due(now, interval(db), last):
         await build(db, now.date().isoformat())
     return []
 
