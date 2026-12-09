@@ -370,6 +370,21 @@ async def scan_put(s: ScanIn):
     return scan_status()
 
 
+@app.get("/api/diag/scan", dependencies=[Depends(auth)])
+async def diag_scan():
+    """How big the full scan's stock list is, and why."""
+    d = get_db()
+    with d.lock:
+        t212_us = d.conn.execute("SELECT COUNT(DISTINCT symbol) FROM t212 WHERE ticker LIKE '%\\_US\\_EQ' ESCAPE '\\' AND type='STOCK'").fetchone()[0]
+        fresh = d.conn.execute("SELECT COUNT(*) FROM cache WHERE k LIKE 'metric:%' AND at > ?", (time.time() - 18 * 3600,)).fetchone()[0]
+    listed = await screenmod._all_listed(d)
+    uni = await screenmod.us_universe(d)
+    sj = json.loads(d.get_kv("screen_json") or "{}")
+    return {"t212_us_stocks": t212_us, "nasdaq_list": len(listed), "scan_universe": len(uni), "metrics_cached_18h": fresh,
+            "last": json.loads(d.get_kv("scan_last") or "{}"), "progress": screenmod.progress(d),
+            "screen": {"day": sj.get("day"), "v": sj.get("v"), "count": sj.get("count")}}
+
+
 @app.post("/api/scan/force", dependencies=[Depends(auth)])
 async def scan_force():
     d = get_db()

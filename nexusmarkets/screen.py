@@ -376,6 +376,9 @@ async def us_universe(db) -> list[dict]:
             "SELECT DISTINCT symbol FROM t212 WHERE ticker LIKE '%\\_US\\_EQ' ESCAPE '\\' AND type='STOCK'").fetchall()]
     if on_t212 and listed:
         return [listed[s] for s in on_t212 if s in listed and listed[s]["dollar_volume"] >= 2e5]
+    if on_t212:  # Nasdaq's list didn't load: scan every US stock on T212 anyway (no liquidity filter)
+        log.warning("scan: Nasdaq stock list unavailable; scanning all %d US stocks on T212", len(on_t212))
+        return [{"symbol": s, "name": None, "sector": None, "price": None} for s in on_t212]
     rows = {u["symbol"]: u for u in await broad_universe(db)}
     for u in await small_universe(db):
         rows.setdefault(u["symbol"], u)
