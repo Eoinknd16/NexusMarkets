@@ -682,6 +682,8 @@ class TradeIn(BaseModel):
     event_id: str | None = None
     note: str | None = Field(default=None, max_length=2000)
     kind: Literal["paper", "real"] = "paper"
+    stop: float | None = Field(default=None, gt=0)
+    target: float | None = Field(default=None, gt=0)
 
     def as_dict(self) -> dict:
         d = self.model_dump()
