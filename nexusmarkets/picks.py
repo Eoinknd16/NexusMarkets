@@ -25,7 +25,7 @@ MAX_PICKS = 5
 MIN_SCORE = 60
 # Bump when scoring changes: a saved list built under older rules (or another style) is rebuilt at once,
 # so the score on a pick always matches what the stock page shows.
-RULES_VERSION = 4
+RULES_VERSION = 5
 # How often the list is rebuilt (set from the app). Hourly / 4-hourly only run on weekdays while the
 # US market is open (13:30-21:00 UTC, from 13:00 to catch the open): nothing changes outside it.
 INTERVALS = {"hourly": 3600, "4h": 4 * 3600, "daily": 86400, "weekly": 7 * 86400}
@@ -64,17 +64,23 @@ def min_score(db) -> int:
         return MIN_SCORE
 
 
-def passes(rv: dict, c: dict, floor: int = MIN_SCORE) -> tuple[bool, str]:
+def passes(rv: dict, c: dict, floor: int = MIN_SCORE, st: str = "swing") -> tuple[bool, str]:
     if rv["score"] < floor:
         return False, f"score {rv['score']} under {floor}"
     price = (c.get("quote") or {}).get("price")
-    if price is not None and price < 5:
+    if st == "spec":
+        if price is not None and price < 0.5:
+            return False, "under $0.50"
+        cap = c.get("market_cap")
+        if cap is not None and cap > 1e10:
+            return False, "too big for a high-risk bet"
+    elif price is not None and price < 5:
         return False, "under $5"
     t = c.get("t212")
     if t is not None and not t.get("available"):
         return False, "not on Trading 212"
     e = c.get("earnings") or {}
-    if e.get("date"):
+    if e.get("date") and st != "spec":  # for a quick bet, results can be the reason to be in
         days = (dt.date.fromisoformat(e["date"]) - dt.date.today()).days
         if 0 <= days <= 7:
             return False, f"results in {days} days"
@@ -99,8 +105,8 @@ def plan(st: str, price: float | None, beta: float | None) -> dict | None:
         return {"stop": round(price * (1 - stop), 2), "target": round(price * (1 + 2 * stop), 2),
                 "stop_pct": -stop * 100, "target_pct": 2 * stop * 100, "horizon": "2 to 8 weeks"}
     if st == "spec":
-        return {"stop": round(price * 0.85, 2), "target": round(price * 1.4, 2), "stop_pct": -15.0, "target_pct": 40.0,
-                "horizon": "days to 4 weeks: small stake, stick to the stop"}
+        return {"stop": round(price * 0.8, 2 if price >= 1 else 3), "target": round(price * 1.6, 2 if price >= 1 else 3),
+                "stop_pct": -20.0, "target_pct": 60.0, "horizon": "days to 3 weeks: small stake, stick to the stop"}
     if st == "growth":
         return {"stop": round(price * 0.85, 2), "target": round(price * 1.35, 2), "stop_pct": -15.0, "target_pct": 35.0,
                 "horizon": "3 to 9 months"}
@@ -116,7 +122,9 @@ async def build(db, day: str | None = None) -> dict:
     from_signals = [r["ticker"] for r in db.query(
         "SELECT ticker, MAX(score) AS s FROM events WHERE ticker IS NOT NULL AND side IN ('buy','new','add') "
         "AND COALESCE(disclosed_on, traded_on, '') >= ? GROUP BY ticker ORDER BY s DESC LIMIT 20", (since,))]
-    from_screen = [r["ticker"] for r in screen.top(db, 25, st)]
+    from_screen = [r["ticker"] for r in screen.top(db, 40 if st == "spec" else 25, st)]
+    if st == "spec":
+        from_signals = from_signals[:8]  # insider/politician buys are mostly big companies: few fit a quick bet
     origin = {t: "signal" for t in from_signals}
     for t in from_screen:
         origin[t] = "both" if t in origin else "screen"
@@ -129,7 +137,7 @@ async def build(db, day: str | None = None) -> dict:
         except Exception as e:
             log.info("picks %s: %s", sym, e)
             continue
-        ok, why = passes(rv, c, floor)
+        ok, why = passes(rv, c, floor, st)
         if ok:
             price = (c.get("quote") or {}).get("price")
             beta = (c.get("price_stats") or {}).get("beta")

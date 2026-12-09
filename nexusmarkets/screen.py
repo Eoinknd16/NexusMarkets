@@ -29,8 +29,10 @@ NASDAQ_SCREENER = "https://api.nasdaq.com/api/screener/stocks"
 STYLES = ("spec", "swing", "growth", "quality")
 STYLE_LABELS = {"spec": "High-risk bets (days to weeks)", "swing": "Swing trades (weeks)", "growth": "Growth (months)",
                 "quality": "Long-term holds (years)"}
+SCREEN_VERSION = 2  # 2: adds the small/cheap pool for high-risk bets
+
 STYLE_HINTS = {
-    "spec": "Small, jumpy stocks with a sudden burst of buying. Big upside, and big, fast losses are common. Keep each bet small.",
+    "spec": "Cheap and small stocks (including under $5) with a sudden burst of buying and a fresh move up. Big upside in days to weeks, and big, fast losses are common: small stakes only.",
     "swing": "Stocks already moving up with room to run. Hold a few weeks with a stop-loss.",
     "growth": "Fast-growing companies with momentum. Hold for months.",
     "quality": "Strong, steady businesses to hold for years and check every quarter.",
@@ -59,22 +61,36 @@ def parse_screener(payload: dict, min_cap: float = 3e8, min_price: float = 3, mi
     return out
 
 
-async def broad_universe(db, limit: int = 1200) -> list[dict]:
-    """All liquid US stocks over $300M from Nasdaq's public stock list (cached a day), most traded first."""
-    hit = db.cache_get("us_universe", 86400)
+async def _all_listed(db) -> list[dict]:
+    """Every US stock on Nasdaq's public list over $30M and $0.50 (cached a day)."""
+    hit = db.cache_get("us_all", 86400)
     if hit:
         return hit
     rows: list[dict] = []
     try:
         r = await net.get(NASDAQ_SCREENER, params={"tableonly": "true", "download": "true", "limit": 10000},
                           headers={"Accept": "application/json", "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"})
-        rows = parse_screener(r.json())
-        rows.sort(key=lambda x: -x["dollar_volume"])
-        rows = rows[:limit]
+        rows = parse_screener(r.json(), min_cap=3e7, min_price=0.5, min_volume=100_000)
     except Exception as e:
         log.warning("Nasdaq stock list: %s (using the S&P 500 only)", e)
-    db.cache_put("us_universe", rows)
+    db.cache_put("us_all", rows)
     return rows
+
+
+async def broad_universe(db, limit: int = 1200) -> list[dict]:
+    """Liquid US stocks over $300M and $3, most traded first."""
+    rows = [r for r in await _all_listed(db) if r["cap"] >= 3e8 and r["price"] >= 3 and r["dollar_volume"] >= 9e5]
+    return sorted(rows, key=lambda x: -x["dollar_volume"])[:limit]
+
+
+def small_pool(rows: list[dict], limit: int = 600) -> list[dict]:
+    """Cheap and small stocks for high-risk bets: $30M-$2B, $0.50-$20, and at least $1M traded a day so you can get out."""
+    out = [r for r in rows if 3e7 <= r["cap"] <= 2e9 and 0.5 <= r["price"] <= 20 and r["dollar_volume"] >= 1e6]
+    return sorted(out, key=lambda x: -x["dollar_volume"])[:limit]
+
+
+async def small_universe(db, limit: int = 600) -> list[dict]:
+    return small_pool(await _all_listed(db), limit)
 
 
 async def universe(db) -> list[dict]:
@@ -228,45 +244,55 @@ def growth_points(s: Score, m: dict) -> None:
 
 
 def spec_points(s: Score, m: dict, price: float | None = None) -> None:
-    """Short, high-risk bets: small and volatile stocks where buying has suddenly picked up."""
+    """Short, high-risk bets: cheap, small, volatile stocks where buying has suddenly picked up."""
+    cap = m.get("marketCapitalization")  # $ millions
+    if cap is not None and cap <= 500:
+        s.add(10, "Tiny company: a little buying moves it a lot")
+    elif cap is not None and cap <= 2_000:
+        s.add(6, "Small company: room for a big move")
+    elif cap is not None and cap <= 10_000:
+        s.add(-4, "Mid-sized: big jumps are rarer")
+    elif cap is not None:
+        s.add(-25, "Too big for a high-risk bet")
+    if price is not None and price < 5:
+        s.add(6, f"Cheap shares (${price:.2f})")
+    elif price is not None and price < 15:
+        s.add(3, f"Low share price (${price:.2f})")
     v10, v3m = m.get("10DayAverageTradingVolume"), m.get("3MonthAverageTradingVolume")
-    if v10 and v3m and v10 / v3m >= 2:
-        s.add(12, f"Trading volume {v10 / v3m:.1f}x normal: something is happening")
+    if v10 and v3m and v10 / v3m >= 2.5:
+        s.add(14, f"Trading volume {v10 / v3m:.1f}x normal: something is happening")
     elif v10 and v3m and v10 / v3m >= 1.5:
         s.add(7, f"Trading volume up {v10 / v3m:.1f}x on normal")
+    elif v10 and v3m and v10 / v3m < 0.8:
+        s.add(-5, "Interest fading (volume below normal)")
     r5 = m.get("5DayPriceReturnDaily")
-    if r5 is not None and 5 <= r5 <= 25:
-        s.add(8, f"Breaking out this week ({r5:+.0f}%)")
-    elif r5 is not None and r5 > 40:
-        s.add(-6, f"Already up {r5:.0f}% this week: late to the party")
+    if r5 is not None and 5 <= r5 <= 30:
+        s.add(10, f"Breaking out this week ({r5:+.0f}%)")
+    elif r5 is not None and r5 > 60:
+        s.add(-8, f"Already up {r5:.0f}% this week: late, and these often fall back hard")
     elif r5 is not None and r5 <= -10:
-        s.add(-5, f"Dropping this week ({r5:+.0f}%)")
+        s.add(-6, f"Dropping this week ({r5:+.0f}%)")
     r13 = m.get("13WeekPriceReturnDaily")
     if r13 is not None and r13 >= 40:
-        s.add(8, f"Big 3-month run ({r13:+.0f}%)")
-    elif r13 is not None and r13 <= -30:
+        s.add(6, f"Big 3-month run ({r13:+.0f}%)")
+    elif r13 is not None and r13 <= -40:
         s.add(-6, f"Sliding ({r13:+.0f}% in 3 months)")
     beta = m.get("beta")
-    if beta is not None and beta >= 2:
-        s.add(6, f"Very jumpy (beta {beta:.1f}): big swings both ways")
-    elif beta is not None and beta < 1:
-        s.add(-8, f"Too steady for a quick bet (beta {beta:.1f})")
-    cap = m.get("marketCapitalization")  # $ millions
-    if cap is not None and 300 <= cap <= 3_000:
-        s.add(8, "Small company: a little buying moves it a lot")
-    elif cap is not None and cap <= 10_000:
-        s.add(4, "Mid-sized company")
-    elif cap is not None and cap >= 50_000:
-        s.add(-8, "Too big to jump quickly")
+    if beta is not None and beta >= 1.8:
+        s.add(5, f"Very jumpy (beta {beta:.1f}): big swings both ways")
+    elif beta is not None and beta < 0.8:
+        s.add(-6, f"Too steady for a quick bet (beta {beta:.1f})")
     hi = m.get("52WeekHigh")
-    if hi and price and price / hi >= 0.9:
-        s.add(5, "Near its 52-week high")
+    if hi and price and price / hi >= 0.85:
+        s.add(5, "Near its 52-week high: breakout territory")
+    elif hi and price and price / hi <= 0.2:
+        s.add(-5, "Down over 80% from its high")
     g = m.get("revenueGrowthTTMYoy")
     if g is not None and g >= 50:
-        s.add(6, f"Revenue growing {g:.0f}% a year")
+        s.add(6, f"Revenue growing {g:.0f}% a year (a real story behind it)")
     margin = m.get("netProfitMarginTTM")
     if margin is not None and margin < -100:
-        s.add(-4, "Burning cash fast: could need to raise money (dilution)")
+        s.add(-4, "Burning cash fast: likely to sell new shares (dilution)")
 
 
 def style_points(s: Score, m: dict, style: str, price: float | None = None) -> None:
@@ -294,13 +320,19 @@ async def run(db, force: bool = False) -> list:
     now = dt.datetime.now(dt.timezone.utc)
     last = json.loads(db.get_kv("screen_json") or "{}")
     # Old-format screens, or ones missing a style, get redone.
-    done_today = last.get("day") == now.date().isoformat() and all(st in (last.get("tops") or {}) for st in STYLES)
+    done_today = (last.get("day") == now.date().isoformat() and all(st in (last.get("tops") or {}) for st in STYLES)
+                  and last.get("v") == SCREEN_VERSION)
     if not force and (done_today or (now.hour, now.minute) < (10, 30)):
         return []
     syms = {u["symbol"]: u for u in await universe(db)}
     for u in await broad_universe(db):
         syms.setdefault(u["symbol"], u)
         syms[u["symbol"]]["price"] = u.get("price")
+    small = set()
+    for u in await small_universe(db):
+        if u["symbol"] not in syms:
+            small.add(u["symbol"])
+            syms[u["symbol"]] = dict(u, small=True)
     extra = [r["ticker"] for r in db.query("SELECT DISTINCT ticker FROM events WHERE ticker IS NOT NULL AND COALESCE(disclosed_on, traded_on, '') >= ?",
                                          ((now.date() - dt.timedelta(days=30)).isoformat(),))]
     extra += [t["ticker"] for t in journal.all_trades(db)]
@@ -312,17 +344,21 @@ async def run(db, force: bool = False) -> list:
         m = await metrics(db, sym)
         if not m:
             continue
-        mc = m.get("marketCapitalization")
-        if mc is not None and mc < 300:  # Finnhub reports $ millions: skip under $300M
-            continue
+        mc = m.get("marketCapitalization")  # Finnhub reports $ millions
         price = u.get("price")
+        tiny = u.get("small") or (mc is not None and mc < 300) or (price is not None and price < 3)
+        if tiny and (mc is None or mc < 30):
+            continue
         row = {"ticker": sym, "name": u.get("name"), "sector": u.get("sector"), "price": price}
         for st in STYLES:
+            if tiny and st != "spec":
+                row[st] = {"score": 0, "reasons": []}  # small and cheap stocks only count as high-risk bets
+                continue
             sc, why = screen_score(m, st, price)
             row[st] = {"score": sc, "reasons": why[1:]}
         results.append(row)
     tops = {st: sorted(results, key=lambda r: -r[st]["score"])[:100] for st in STYLES}
-    db.set_kv("screen_json", json.dumps({"day": now.date().isoformat(), "count": len(results),
+    db.set_kv("screen_json", json.dumps({"day": now.date().isoformat(), "count": len(results), "v": SCREEN_VERSION,
                                          "top": [dict(r, score=r["quality"]["score"], reasons=r["quality"]["reasons"]) for r in tops["quality"]],
                                          "tops": tops}))
     log.info("screen: %d stocks scored", len(results))
