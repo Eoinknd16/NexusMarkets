@@ -75,7 +75,7 @@ def test_screen_score_and_candidates(tmp_path, monkeypatch):
 
     db = Db(str(tmp_path / "s.db"))
     picks.ensure(db)
-    db.set_kv("screen_json", '{"day": "x", "top": [{"ticker": "SCRN", "score": 72}]}')
+    db.set_kv("screen_json", '{"day": "x", "tops": {"swing": [{"ticker": "SCRN", "swing": {"score": 72, "reasons": []}}]}}')
     db.upsert_events([Event(id="e1", source="insider", actor="A", side="buy", ticker="SIG", title="t", disclosed_on=TODAY.isoformat(), score=70)])
 
     async def fake_review(db_, sym, style=None):
@@ -140,3 +140,15 @@ def test_stale_list_is_rebuilt(tmp_path, monkeypatch):
     db.set_kv("picks_today", json.dumps({"day": today, "built_at": 1, "style": "growth", "picks": []}))
     asyncio.run(picks.daily_job(db))
     assert len(built) == 1  # older rules / other style: rebuilt straight away
+
+
+def test_spec_style_scores_jumpy_small_caps():
+    from nexusmarkets import screen
+    jumpy = {"10DayAverageTradingVolume": 3e6, "3MonthAverageTradingVolume": 1e6, "5DayPriceReturnDaily": 12,
+             "13WeekPriceReturnDaily": 60, "beta": 2.6, "marketCapitalization": 900, "52WeekHigh": 10, "revenueGrowthTTMYoy": 80}
+    giant = {"beta": 0.8, "marketCapitalization": 900_000, "5DayPriceReturnDaily": 1}
+    hi, _ = screen.screen_score(jumpy, "spec", 9.6)
+    lo, _ = screen.screen_score(giant, "spec", 100)
+    assert hi >= 85 and lo <= 30
+    from nexusmarkets import picks
+    assert picks.plan("spec", 10, 2.5)["stop"] == 8.5

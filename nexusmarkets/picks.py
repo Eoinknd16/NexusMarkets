@@ -25,7 +25,7 @@ MAX_PICKS = 5
 MIN_SCORE = 60
 # Bump when scoring changes: a saved list built under older rules (or another style) is rebuilt at once,
 # so the score on a pick always matches what the stock page shows.
-RULES_VERSION = 3
+RULES_VERSION = 4
 # How often the list is rebuilt (set from the app). Hourly / 4-hourly only run on weekdays while the
 # US market is open (13:30-21:00 UTC, from 13:00 to catch the open): nothing changes outside it.
 INTERVALS = {"hourly": 3600, "4h": 4 * 3600, "daily": 86400, "weekly": 7 * 86400}
@@ -50,9 +50,23 @@ def ensure(db) -> None:
         db.conn.executescript(SCHEMA)
 
 
-def passes(rv: dict, c: dict) -> tuple[bool, str]:
-    if rv["score"] < MIN_SCORE:
-        return False, f"score {rv['score']} under {MIN_SCORE}"
+def max_picks(db) -> int:
+    try:
+        return max(1, min(10, int(db.get_kv("picks_max") or MAX_PICKS)))
+    except ValueError:
+        return MAX_PICKS
+
+
+def min_score(db) -> int:
+    try:
+        return max(45, min(85, int(db.get_kv("picks_min_score") or MIN_SCORE)))
+    except ValueError:
+        return MIN_SCORE
+
+
+def passes(rv: dict, c: dict, floor: int = MIN_SCORE) -> tuple[bool, str]:
+    if rv["score"] < floor:
+        return False, f"score {rv['score']} under {floor}"
     price = (c.get("quote") or {}).get("price")
     if price is not None and price < 5:
         return False, "under $5"
@@ -84,6 +98,9 @@ def plan(st: str, price: float | None, beta: float | None) -> dict | None:
         stop = 0.10 if (beta or 1) >= 1.8 else 0.08
         return {"stop": round(price * (1 - stop), 2), "target": round(price * (1 + 2 * stop), 2),
                 "stop_pct": -stop * 100, "target_pct": 2 * stop * 100, "horizon": "2 to 8 weeks"}
+    if st == "spec":
+        return {"stop": round(price * 0.85, 2), "target": round(price * 1.4, 2), "stop_pct": -15.0, "target_pct": 40.0,
+                "horizon": "days to 4 weeks: small stake, stick to the stop"}
     if st == "growth":
         return {"stop": round(price * 0.85, 2), "target": round(price * 1.35, 2), "stop_pct": -15.0, "target_pct": 35.0,
                 "horizon": "3 to 9 months"}
@@ -94,6 +111,7 @@ def plan(st: str, price: float | None, beta: float | None) -> dict | None:
 async def build(db, day: str | None = None) -> dict:
     day = day or dt.date.today().isoformat()
     st = style(db)
+    floor, limit = min_score(db), max_picks(db)
     since = (dt.date.today() - dt.timedelta(days=30)).isoformat()
     from_signals = [r["ticker"] for r in db.query(
         "SELECT ticker, MAX(score) AS s FROM events WHERE ticker IS NOT NULL AND side IN ('buy','new','add') "
@@ -111,7 +129,7 @@ async def build(db, day: str | None = None) -> dict:
         except Exception as e:
             log.info("picks %s: %s", sym, e)
             continue
-        ok, why = passes(rv, c)
+        ok, why = passes(rv, c, floor)
         if ok:
             price = (c.get("quote") or {}).get("price")
             beta = (c.get("price_stats") or {}).get("beta")
@@ -121,7 +139,7 @@ async def build(db, day: str | None = None) -> dict:
         else:
             rejected.append({"ticker": sym, "score": rv["score"], "why": why})
     chosen.sort(key=lambda p: -p["score"])
-    chosen = chosen[:MAX_PICKS]
+    chosen = chosen[:limit]
     with db.lock, db.conn:
         for i, p in enumerate(chosen, 1):
             # One row per stock per day: the first time it's picked is the price its track record is judged from.
@@ -129,7 +147,8 @@ async def build(db, day: str | None = None) -> dict:
                             (day, p["ticker"], i, p["score"], p["price"], p["verdict"], json.dumps(p["reasons"])))
     out = {"day": day, "picks": chosen, "considered": len(cands), "rejected": rejected[:15], "built_at": time.time(),
            "used_screen": bool(from_screen), "from_screen": len(from_screen), "from_signals": len(from_signals),
-           "style": st, "style_label": screen.STYLE_LABELS[st], "rules": RULES_VERSION,
+           "style": st, "style_label": screen.STYLE_LABELS[st], "rules": RULES_VERSION, "min_score": floor, "max_picks": limit,
+           "screen_has_style": screen.has_style(db, st),
            "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day")}
     db.set_kv("picks_today", json.dumps(out))
     log.info("picks %s: %d of %d", day, len(chosen), len(cands))
@@ -178,7 +197,10 @@ async def daily_job(db) -> list:
     """Runs every 10 minutes; rebuilds the list when the chosen interval says so."""
     now = dt.datetime.now(dt.timezone.utc)
     last = json.loads(db.get_kv("picks_today") or "{}")
-    stale = last and (last.get("rules") != RULES_VERSION or last.get("style") != style(db))
+    stale = last and (last.get("rules") != RULES_VERSION or last.get("style") != style(db)
+                      or last.get("min_score", MIN_SCORE) != min_score(db) or last.get("max_picks", MAX_PICKS) != max_picks(db)
+                      # built before the market-wide screen had this style: redo once it has
+                      or (last.get("screen_has_style") is False and screen.has_style(db, style(db))))
     if stale or is_due(now, interval(db), last):
         await build(db, now.date().isoformat())
     return []
