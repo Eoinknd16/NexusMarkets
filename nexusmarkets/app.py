@@ -25,6 +25,24 @@ db: Db | None = None
 status: dict[str, dict] = {}
 
 
+_memo: dict[str, tuple[float, object]] = {}
+
+
+async def memo(key: str, ttl: float, fn):
+    """Keeps slow, rarely-changing responses in memory for a few minutes so pages open fast."""
+    hit = _memo.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    val = await fn()
+    _memo[key] = (time.time(), val)
+    return val
+
+
+def forget(prefix: str) -> None:
+    for k in [k for k in _memo if k.startswith(prefix)]:
+        _memo.pop(k, None)
+
+
 def get_db() -> Db:
     assert db is not None
     return db
@@ -177,6 +195,10 @@ async def summary(days: int = 7, top: int = 5):
 
 @app.get("/api/ticker/{symbol}", dependencies=[Depends(auth)])
 async def ticker(symbol: str):
+    return await memo(f"ticker:{symbol.upper()}", 300, lambda: _ticker(symbol))
+
+
+async def _ticker(symbol: str):
     d, sym = get_db(), symbol.upper()
     c = await market.chart(d, sym, "5y")
     quote = None
@@ -223,7 +245,7 @@ async def picks(track: bool = True):
     d = get_db()
     today = picksmod.view(d) if d.get_kv("picks_all") else json.loads(d.get_kv("picks_today") or '{"day": null, "picks": [], "pending": true}')
     out = {"today": today, "settings": picks_settings_now(), "progress": picksmod.progress(d)}
-    out["track"] = await picksmod.history(d) if track else None
+    out["track"] = await memo("picks_track", 1800, lambda: picksmod.history(d)) if track else None
     return out
 
 
@@ -362,7 +384,7 @@ async def scan_force():
 
 @app.get("/api/scorecard", dependencies=[Depends(auth)])
 async def scorecard_get(horizon: int = Query(90, ge=7, le=365)):
-    return await scorecardmod.build(get_db(), horizon)
+    return await memo(f"scorecard:{horizon}", 3600, lambda: scorecardmod.build(get_db(), horizon))
 
 
 class TuneIn(BaseModel):
@@ -455,7 +477,7 @@ def _gerr(e: Exception) -> HTTPException:
 
 @app.get("/api/groups", dependencies=[Depends(auth)])
 async def groups_list():
-    return {"groups": await groupsmod.listing(get_db()), "sources": groupsmod.SOURCES}
+    return {"groups": await memo("groups", 120, lambda: groupsmod.listing(get_db())), "sources": groupsmod.SOURCES}
 
 
 @app.post("/api/groups/preview", dependencies=[Depends(auth)])
@@ -468,6 +490,7 @@ async def groups_preview(g: GroupPreviewIn):
 
 @app.post("/api/groups", dependencies=[Depends(auth)])
 async def groups_create(g: GroupIn):
+    forget("groups")
     try:
         return await groupsmod.create(get_db(), {**g.model_dump(), "items": [i.model_dump() for i in g.items]})
     except groupsmod.GroupError as e:
@@ -484,6 +507,7 @@ async def groups_get(gid: int):
 
 @app.put("/api/groups/{gid}", dependencies=[Depends(auth)])
 async def groups_edit(gid: int, g: GroupEditIn):
+    forget("groups")
     try:
         groupsmod.update(get_db(), gid, g.name, g.targets)
         return await groupsmod.detail(get_db(), gid)
@@ -493,6 +517,7 @@ async def groups_edit(gid: int, g: GroupEditIn):
 
 @app.delete("/api/groups/{gid}", dependencies=[Depends(auth)])
 async def groups_close(gid: int):
+    forget("groups")
     groupsmod.close(get_db(), gid)
     return {"ok": True}
 
@@ -507,6 +532,7 @@ async def groups_plan(gid: int, p: PlanIn):
 
 @app.post("/api/groups/{gid}/execute", dependencies=[Depends(auth)])
 async def groups_execute(gid: int, x: ExecIn):
+    forget("groups")
     try:
         await groupsmod.execute_paper(get_db(), gid, x.orders)
         return await groupsmod.detail(get_db(), gid)
@@ -648,6 +674,7 @@ async def order_preview_batch(b: BatchIn):
 
 @app.post("/api/orders/confirm_batch", dependencies=[Depends(auth)])
 async def order_confirm_batch(c: BatchConfirmIn):
+    forget("groups")
     try:
         return await ordersmod.confirm_batch(get_db(), c.batch_id)
     except ordersmod.OrderError as e:
