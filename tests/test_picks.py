@@ -151,4 +151,11 @@ def test_spec_style_scores_jumpy_small_caps():
     lo, _ = screen.screen_score(giant, "spec", 100)
     assert hi >= 85 and lo <= 30
     from nexusmarkets import picks
-    assert picks.plan("spec", 10, 2.5)["stop"] == 8.5
+    assert picks.plan("spec", 10, 2.5)["stop"] == 8.0 and picks.plan("spec", 0.75, 3)["target"] == 1.2
+    rows = [{"symbol": "PENY", "cap": 8e7, "price": 1.2, "dollar_volume": 3e6},
+            {"symbol": "BIG", "cap": 5e11, "price": 200, "dollar_volume": 9e9},
+            {"symbol": "DEAD", "cap": 5e7, "price": 0.9, "dollar_volume": 2e5}]
+    assert [r["symbol"] for r in screen.small_pool(rows)] == ["PENY"]
+    ok, _ = picks.passes({"score": 80}, {"quote": {"price": 1.2}, "market_cap": 8e7}, 60, "spec")
+    bad, why = picks.passes({"score": 80}, {"quote": {"price": 300}, "market_cap": 5e11}, 60, "spec")
+    assert ok and not bad and "too big" in why
