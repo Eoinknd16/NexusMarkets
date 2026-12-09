@@ -26,8 +26,15 @@ FALLBACK = ("AAPL MSFT NVDA AMZN GOOGL META AVGO TSLA BRK.B JPM LLY V UNH XOM MA
 
 
 NASDAQ_SCREENER = "https://api.nasdaq.com/api/screener/stocks"
-STYLES = ("swing", "growth", "quality")
-STYLE_LABELS = {"swing": "Swing trades (weeks)", "growth": "Growth (months)", "quality": "Long-term quality (years)"}
+STYLES = ("spec", "swing", "growth", "quality")
+STYLE_LABELS = {"spec": "High-risk bets (days to weeks)", "swing": "Swing trades (weeks)", "growth": "Growth (months)",
+                "quality": "Long-term holds (years)"}
+STYLE_HINTS = {
+    "spec": "Small, jumpy stocks with a sudden burst of buying. Big upside, and big, fast losses are common. Keep each bet small.",
+    "swing": "Stocks already moving up with room to run. Hold a few weeks with a stop-loss.",
+    "growth": "Fast-growing companies with momentum. Hold for months.",
+    "quality": "Strong, steady businesses to hold for years and check every quarter.",
+}
 
 
 def _num(v) -> float | None:
@@ -220,8 +227,52 @@ def growth_points(s: Score, m: dict) -> None:
         s.add(2, "Not yet a giant: more room to grow")
 
 
+def spec_points(s: Score, m: dict, price: float | None = None) -> None:
+    """Short, high-risk bets: small and volatile stocks where buying has suddenly picked up."""
+    v10, v3m = m.get("10DayAverageTradingVolume"), m.get("3MonthAverageTradingVolume")
+    if v10 and v3m and v10 / v3m >= 2:
+        s.add(12, f"Trading volume {v10 / v3m:.1f}x normal: something is happening")
+    elif v10 and v3m and v10 / v3m >= 1.5:
+        s.add(7, f"Trading volume up {v10 / v3m:.1f}x on normal")
+    r5 = m.get("5DayPriceReturnDaily")
+    if r5 is not None and 5 <= r5 <= 25:
+        s.add(8, f"Breaking out this week ({r5:+.0f}%)")
+    elif r5 is not None and r5 > 40:
+        s.add(-6, f"Already up {r5:.0f}% this week: late to the party")
+    elif r5 is not None and r5 <= -10:
+        s.add(-5, f"Dropping this week ({r5:+.0f}%)")
+    r13 = m.get("13WeekPriceReturnDaily")
+    if r13 is not None and r13 >= 40:
+        s.add(8, f"Big 3-month run ({r13:+.0f}%)")
+    elif r13 is not None and r13 <= -30:
+        s.add(-6, f"Sliding ({r13:+.0f}% in 3 months)")
+    beta = m.get("beta")
+    if beta is not None and beta >= 2:
+        s.add(6, f"Very jumpy (beta {beta:.1f}): big swings both ways")
+    elif beta is not None and beta < 1:
+        s.add(-8, f"Too steady for a quick bet (beta {beta:.1f})")
+    cap = m.get("marketCapitalization")  # $ millions
+    if cap is not None and 300 <= cap <= 3_000:
+        s.add(8, "Small company: a little buying moves it a lot")
+    elif cap is not None and cap <= 10_000:
+        s.add(4, "Mid-sized company")
+    elif cap is not None and cap >= 50_000:
+        s.add(-8, "Too big to jump quickly")
+    hi = m.get("52WeekHigh")
+    if hi and price and price / hi >= 0.9:
+        s.add(5, "Near its 52-week high")
+    g = m.get("revenueGrowthTTMYoy")
+    if g is not None and g >= 50:
+        s.add(6, f"Revenue growing {g:.0f}% a year")
+    margin = m.get("netProfitMarginTTM")
+    if margin is not None and margin < -100:
+        s.add(-4, "Burning cash fast: could need to raise money (dilution)")
+
+
 def style_points(s: Score, m: dict, style: str, price: float | None = None) -> None:
-    if style == "swing":
+    if style == "spec":
+        spec_points(s, m, price)
+    elif style == "swing":
         swing_points(s, m, price)
     elif style == "growth":
         growth_points(s, m)
@@ -242,7 +293,8 @@ async def run(db, force: bool = False) -> list:
         return []
     now = dt.datetime.now(dt.timezone.utc)
     last = json.loads(db.get_kv("screen_json") or "{}")
-    done_today = last.get("day") == now.date().isoformat() and last.get("tops")  # old-format screens get redone
+    # Old-format screens, or ones missing a style, get redone.
+    done_today = last.get("day") == now.date().isoformat() and all(st in (last.get("tops") or {}) for st in STYLES)
     if not force and (done_today or (now.hour, now.minute) < (10, 30)):
         return []
     syms = {u["symbol"]: u for u in await universe(db)}
@@ -282,8 +334,12 @@ async def run(db, force: bool = False) -> list:
     return []
 
 
+def has_style(db, style: str) -> bool:
+    return bool(json.loads(db.get_kv("screen_json") or "{}").get("tops", {}).get(style))
+
+
 def top(db, n: int = 25, style: str = "quality") -> list[dict]:
     data = json.loads(db.get_kv("screen_json") or "{}")
     if data.get("tops", {}).get(style):
         return [dict(r, score=r[style]["score"], reasons=r[style]["reasons"]) for r in data["tops"][style][:n]]
-    return (data.get("top") or [])[:n]
+    return []  # no screen for this style yet: picks use trade signals until it runs

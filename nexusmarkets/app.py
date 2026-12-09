@@ -222,12 +222,15 @@ def picks_settings_now() -> dict:
     last = json.loads(d.get_kv("picks_today") or "{}")
     return {"interval": every, "options": picksmod.LABELS, "last_built": last.get("built_at"),
             "next_at": picksmod.next_run(dt.datetime.now(dt.timezone.utc), every, last),
-            "style": picksmod.style(d), "styles": screenmod.STYLE_LABELS}
+            "style": picksmod.style(d), "styles": screenmod.STYLE_LABELS, "style_hints": screenmod.STYLE_HINTS,
+            "max_picks": picksmod.max_picks(d), "min_score": picksmod.min_score(d)}
 
 
 class PicksSettingsIn(BaseModel):
     interval: Literal["hourly", "4h", "daily", "weekly"] | None = None
-    style: Literal["swing", "growth", "quality"] | None = None
+    style: Literal["spec", "swing", "growth", "quality"] | None = None
+    max_picks: int | None = Field(default=None, ge=1, le=10)
+    min_score: int | None = Field(default=None, ge=45, le=85)
 
 
 @app.put("/api/picks/settings", dependencies=[Depends(auth)])
@@ -235,9 +238,18 @@ async def set_picks_settings(p: PicksSettingsIn):
     d = get_db()
     if p.interval:
         d.set_kv("picks_interval", p.interval)
+    changed = False
     if p.style and p.style != picksmod.style(d):
         d.set_kv("picks_style", p.style)
-        asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))  # rebuild for the new style
+        changed = True
+    if p.max_picks is not None and p.max_picks != picksmod.max_picks(d):
+        d.set_kv("picks_max", str(p.max_picks))
+        changed = True
+    if p.min_score is not None and p.min_score != picksmod.min_score(d):
+        d.set_kv("picks_min_score", str(p.min_score))
+        changed = True
+    if changed:
+        asyncio.create_task(run_job("picks", lambda db_: picksmod.build(db_)))  # rebuild with the new settings
     return picks_settings_now()
 
 
