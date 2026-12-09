@@ -18,7 +18,7 @@ import json
 import logging
 import time
 
-from . import company, review, screen
+from . import company, review, scorecard, screen
 from .sources import market
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS picks (
 def ensure(db) -> None:
     with db.lock, db.conn:
         db.conn.executescript(SCHEMA)
+    scorecard.ensure(db)
 
 
 def max_picks(db) -> int:
@@ -187,6 +188,8 @@ async def _build(db, day: str | None) -> dict:
             beta = (c.get("price_stats") or {}).get("beta")
             scored.append({"ticker": sym, "name": rv.get("name"), "score": rv["score"], "verdict": rv["verdict"],
                            "origin": origin.get(sym), "price": price, "plan": plan(st, price, beta), "ok": ok, "why": why,
+                           "tags": rv.get("tags") or [], "sector": c.get("industry"),
+                           "volatility": (c.get("price_stats") or {}).get("volatility_pct"),
                            "reasons": [w for w in rv["breakdown"] if not w.startswith("+40")][:6]})
         scored.sort(key=lambda p: -p["score"])
         all_out[st] = {"scored": scored, "considered": len(cands), "from_screen": n_screen, "from_signals": n_signals,
@@ -194,6 +197,9 @@ async def _build(db, day: str | None) -> dict:
     db.set_kv("picks_all", json.dumps({"day": day, "built_at": time.time(), "rules": RULES_VERSION,
                                        "screen_day": json.loads(db.get_kv("screen_json") or "{}").get("day"), "styles": all_out}))
     out = view(db)
+    floor, limit = min_score(db), max_picks(db)
+    for st, part in all_out.items():  # every style's list feeds the per-signal scorecard
+        scorecard.log_picks(db, day, st, [p for p in part["scored"] if p["ok"] and p["score"] >= floor][:limit])
     with db.lock, db.conn:
         for i, p in enumerate(out["picks"], 1):
             # One row per stock per day: the first time it's picked is the price its track record is judged from.

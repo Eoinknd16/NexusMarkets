@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, orders as ordersmod, net, review as reviewmod, scoring, signals
+from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, orders as ordersmod, groups as groupsmod, risk as riskmod, scorecard as scorecardmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -64,6 +64,8 @@ async def lifespan(app: FastAPI):
     watchmod.ensure(db)
     portfoliomod.ensure(db)
     ordersmod.ensure(db)
+    groupsmod.ensure(db)
+    scorecardmod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -78,11 +80,13 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("t212", t212.refresh, 24 * 60, 5))
     tasks.append(loop("signal_stats", signals.run, 12 * 60, 15 * 60))
     tasks.append(loop("enrich", enrichmod.run, 30, 4 * 60))
-    tasks.append(loop("screen", screenmod.run, 15, 7 * 60))
+    tasks.append(loop("screen", screenmod.run, 5, 7 * 60))  # checks every 5 min whether the nightly scan is due
     tasks.append(loop("watch", watchmod.run, 30, 3 * 60))
     tasks.append(loop("portfolio", portfoliomod.daily, 60, 9 * 60))
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     tasks.append(loop("orders", ordersmod.follow, 2, 90))
+    tasks.append(loop("paper_autostop", portfoliomod.auto_stop, 15, 5 * 60))
+    tasks.append(loop("autotune", scorecardmod.tune, 360, 20 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
     for t in running:
@@ -279,14 +283,230 @@ async def portfolio(kind: Literal["paper", "real"] = "paper"):
 
 
 class PaperSettingsIn(BaseModel):
-    start_cash: float = Field(gt=0, le=100_000_000)
-    currency: Literal["EUR", "USD", "GBP"] = "EUR"
+    start_cash: float | None = Field(default=None, gt=0, le=100_000_000)
+    currency: Literal["EUR", "USD", "GBP"] | None = None
+    fx_fee: bool | None = None
+    auto_stop: bool | None = None
 
 
 @app.put("/api/portfolio/paper", dependencies=[Depends(auth)])
 async def set_paper(p: PaperSettingsIn):
-    portfoliomod.set_paper_settings(get_db(), p.start_cash, p.currency)
+    portfoliomod.set_paper_settings(get_db(), p.start_cash, p.currency, p.fx_fee, p.auto_stop)
     return await portfoliomod.paper(get_db())
+
+
+class PaperResetIn(BaseModel):
+    start_cash: float | None = Field(default=None, gt=0, le=100_000_000)
+    currency: Literal["EUR", "USD", "GBP"] | None = None
+
+
+@app.post("/api/portfolio/paper/reset", dependencies=[Depends(auth)])
+async def reset_paper(p: PaperResetIn):
+    return await portfoliomod.reset_paper(get_db(), p.start_cash, p.currency)
+
+
+class CashIn(BaseModel):
+    amount: float = Field(ge=-100_000_000, le=100_000_000)
+
+
+@app.post("/api/portfolio/paper/cash", dependencies=[Depends(auth)])
+async def paper_cash(c: CashIn):
+    portfoliomod.move_cash(get_db(), c.amount)
+    return await portfoliomod.paper(get_db())
+
+
+# ---- nightly scan --------------------------------------------------------------------------
+
+def scan_status() -> dict:
+    d = get_db()
+    last = json.loads(d.get_kv("scan_last") or "{}")
+    nxt = screenmod.next_start(d)
+    return {"last": last, "next_at": nxt.timestamp(), "ready_by": screenmod.ready_by(d), "timezone": settings.timezone,
+            "start_hours_before": screenmod.SCAN_HOURS, "progress": screenmod.progress(d), "picks_progress": picksmod.progress(d),
+            "sources": {"finnhub": bool(settings.finnhub_key), "sec": settings.sec_ready, "t212_instruments": d.t212_count(),
+                        "t212_trading": ordersmod.status()["enabled"]},
+            "jobs": {k: v for k, v in status.items() if k in ("screen", "picks", "t212", "insiders", "congress")}}
+
+
+@app.get("/api/scan", dependencies=[Depends(auth)])
+async def scan_get():
+    return scan_status()
+
+
+class ScanIn(BaseModel):
+    ready_by: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+@app.put("/api/scan", dependencies=[Depends(auth)])
+async def scan_put(s: ScanIn):
+    get_db().set_kv("scan_ready_by", s.ready_by)
+    return scan_status()
+
+
+@app.post("/api/scan/force", dependencies=[Depends(auth)])
+async def scan_force():
+    d = get_db()
+    if not screenmod.progress(d).get("running"):
+        d.set_kv("scan_force", "1")
+        screenmod._progress(d, running=True, stage="list", done=0, total=0, started_at=time.time(), forced=True)
+        asyncio.create_task(run_job("screen", screenmod.run))
+    return scan_status()
+
+
+# ---- scorecard & risk ------------------------------------------------------------------------
+
+@app.get("/api/scorecard", dependencies=[Depends(auth)])
+async def scorecard_get(horizon: int = Query(90, ge=7, le=365)):
+    return await scorecardmod.build(get_db(), horizon)
+
+
+class TuneIn(BaseModel):
+    autotune: bool
+
+
+@app.put("/api/scorecard", dependencies=[Depends(auth)])
+async def scorecard_put(t: TuneIn):
+    get_db().set_kv("autotune", "on" if t.autotune else "off")
+    return scorecardmod.settings(get_db())
+
+
+@app.get("/api/risk", dependencies=[Depends(auth)])
+async def risk_get():
+    return {"settings": riskmod.settings(get_db()), "weather": await riskmod.weather(get_db())}
+
+
+class RiskIn(BaseModel):
+    risk_pct: float | None = Field(default=None, ge=0.1, le=5)
+    max_open: int | None = Field(default=None, ge=1, le=50)
+    max_stock_pct: float | None = Field(default=None, ge=1, le=100)
+    max_sector_pct: float | None = Field(default=None, ge=5, le=100)
+    spec_total_pct: float | None = Field(default=None, ge=0, le=100)
+    max_order: float | None = Field(default=None, ge=0)
+    always_stop: bool | None = None
+    weather_filter: bool | None = None
+
+
+@app.put("/api/risk", dependencies=[Depends(auth)])
+async def risk_put(r: RiskIn):
+    riskmod.save(get_db(), r.model_dump())
+    return await risk_get()
+
+
+class SizeIn(BaseModel):
+    ticker: str
+    price: float = Field(gt=0)
+    stop: float | None = None
+    kind: Literal["real", "paper"] = "real"
+    style: str | None = None
+
+
+@app.post("/api/risk/size", dependencies=[Depends(auth)])
+async def risk_size(z: SizeIn):
+    return await riskmod.size(get_db(), z.ticker.upper(), z.price, z.stop, z.kind, z.style)
+
+
+# ---- groups -------------------------------------------------------------------------------
+
+class GroupPreviewIn(BaseModel):
+    source: str = "picks"
+    n: int = Field(5, ge=1, le=20)
+    weighting: Literal["equal", "score", "risk"] = "equal"
+    min_score: int = Field(0, ge=0, le=100)
+    max_per_sector: int | None = Field(2, ge=1, le=20)
+    amount: float = Field(0, ge=0)
+
+
+class GroupItem(BaseModel):
+    ticker: str
+    weight: float = Field(gt=0)
+
+
+class GroupIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    kind: Literal["paper", "real"] = "paper"
+    source: str | None = None
+    items: list[GroupItem]
+    amount: float = Field(0, ge=0)
+    also_pie: bool = False
+
+
+class GroupEditIn(BaseModel):
+    name: str | None = Field(default=None, max_length=40)
+    targets: dict[str, float] | None = None
+
+
+class PlanIn(BaseModel):
+    action: Literal["add", "rebalance", "sell_all"]
+    amount: float = Field(0, ge=0)
+
+
+class ExecIn(BaseModel):
+    orders: list[dict]
+
+
+def _gerr(e: Exception) -> HTTPException:
+    return HTTPException(400, str(e))
+
+
+@app.get("/api/groups", dependencies=[Depends(auth)])
+async def groups_list():
+    return {"groups": await groupsmod.listing(get_db()), "sources": groupsmod.SOURCES}
+
+
+@app.post("/api/groups/preview", dependencies=[Depends(auth)])
+async def groups_preview(g: GroupPreviewIn):
+    try:
+        return await groupsmod.preview(get_db(), g.model_dump())
+    except groupsmod.GroupError as e:
+        raise _gerr(e)
+
+
+@app.post("/api/groups", dependencies=[Depends(auth)])
+async def groups_create(g: GroupIn):
+    try:
+        return await groupsmod.create(get_db(), {**g.model_dump(), "items": [i.model_dump() for i in g.items]})
+    except groupsmod.GroupError as e:
+        raise _gerr(e)
+
+
+@app.get("/api/groups/{gid}", dependencies=[Depends(auth)])
+async def groups_get(gid: int):
+    try:
+        return await groupsmod.detail(get_db(), gid)
+    except groupsmod.GroupError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.put("/api/groups/{gid}", dependencies=[Depends(auth)])
+async def groups_edit(gid: int, g: GroupEditIn):
+    try:
+        groupsmod.update(get_db(), gid, g.name, g.targets)
+        return await groupsmod.detail(get_db(), gid)
+    except groupsmod.GroupError as e:
+        raise _gerr(e)
+
+
+@app.delete("/api/groups/{gid}", dependencies=[Depends(auth)])
+async def groups_close(gid: int):
+    groupsmod.close(get_db(), gid)
+    return {"ok": True}
+
+
+@app.post("/api/groups/{gid}/plan", dependencies=[Depends(auth)])
+async def groups_plan(gid: int, p: PlanIn):
+    try:
+        return await groupsmod.plan(get_db(), gid, p.action, p.amount)
+    except groupsmod.GroupError as e:
+        raise _gerr(e)
+
+
+@app.post("/api/groups/{gid}/execute", dependencies=[Depends(auth)])
+async def groups_execute(gid: int, x: ExecIn):
+    try:
+        await groupsmod.execute_paper(get_db(), gid, x.orders)
+        return await groupsmod.detail(get_db(), gid)
+    except groupsmod.GroupError as e:
+        raise _gerr(e)
 
 
 class WatchIn(BaseModel):
@@ -400,6 +620,31 @@ async def order_preview(o: OrderIn):
 async def order_confirm(c: ConfirmIn):
     try:
         return await ordersmod.confirm(get_db(), c.preview_id)
+    except ordersmod.OrderError as e:
+        raise _order_error(e)
+
+
+class BatchIn(BaseModel):
+    items: list[OrderIn] = Field(min_length=1, max_length=20)
+    group_id: int | None = None
+
+
+class BatchConfirmIn(BaseModel):
+    batch_id: str = Field(min_length=8, max_length=64)
+
+
+@app.post("/api/orders/preview_batch", dependencies=[Depends(auth)])
+async def order_preview_batch(b: BatchIn):
+    try:
+        return await ordersmod.preview_batch(get_db(), [i.model_dump() for i in b.items], b.group_id)
+    except ordersmod.OrderError as e:
+        raise _order_error(e)
+
+
+@app.post("/api/orders/confirm_batch", dependencies=[Depends(auth)])
+async def order_confirm_batch(c: BatchConfirmIn):
+    try:
+        return await ordersmod.confirm_batch(get_db(), c.batch_id)
     except ordersmod.OrderError as e:
         raise _order_error(e)
 

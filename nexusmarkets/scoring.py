@@ -30,12 +30,15 @@ class Score:
     def __init__(self) -> None:
         self.total = 0
         self.why: list[str] = []
+        self.tags: list[str] = []  # which signals fired (for the per-signal scorecard)
 
-    def add(self, pts: int, text: str) -> None:
+    def add(self, pts: int, text: str, tag: str | None = None) -> None:
         if not pts:
             return
         self.total += pts
         self.why.append(f"{'+' if pts > 0 else '−'}{abs(pts)} · {text}")
+        if tag and pts > 0 and tag not in self.tags:
+            self.tags.append(tag)
 
 
 def is_exec(role: str) -> bool:

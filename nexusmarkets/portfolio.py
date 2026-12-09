@@ -91,14 +91,77 @@ def history(db, kind: str, days: int = 365) -> list[dict]:
 
 # ---- paper ---------------------------------------------------------------------------------------------
 
+FX_FEE = 0.0015  # Trading 212's currency conversion fee
+
+
 def paper_settings(db) -> dict:
     s = json.loads(db.get_kv("paper_settings") or "{}")
-    return {"start_cash": float(s.get("start_cash", 10000)), "currency": s.get("currency", "EUR")}
+    return {"start_cash": float(s.get("start_cash", 10000)), "currency": s.get("currency", "EUR"),
+            "fx_fee": bool(s.get("fx_fee", True)), "auto_stop": bool(s.get("auto_stop", True)),
+            "run": journal.paper_run(db), "started": s.get("started")}
 
 
-def set_paper_settings(db, start_cash: float, currency: str) -> dict:
-    db.set_kv("paper_settings", json.dumps({"start_cash": start_cash, "currency": currency.upper()}))
+def set_paper_settings(db, start_cash: float | None = None, currency: str | None = None, fx_fee: bool | None = None,
+                       auto_stop: bool | None = None) -> dict:
+    cur = json.loads(db.get_kv("paper_settings") or "{}")
+    if start_cash is not None:
+        cur["start_cash"] = start_cash
+    if currency:
+        cur["currency"] = currency.upper()
+    if fx_fee is not None:
+        cur["fx_fee"] = fx_fee
+    if auto_stop is not None:
+        cur["auto_stop"] = auto_stop
+    cur.setdefault("started", dt.date.today().isoformat())
+    db.set_kv("paper_settings", json.dumps(cur))
     return paper_settings(db)
+
+
+def cash_moves(db) -> list[dict]:
+    return json.loads(db.get_kv(f"paper_cash_moves:{journal.paper_run(db)}") or "[]")
+
+
+def move_cash(db, amount: float) -> list[dict]:
+    moves = cash_moves(db)
+    moves.append({"day": dt.date.today().isoformat(), "amount": round(amount, 2)})
+    db.set_kv(f"paper_cash_moves:{journal.paper_run(db)}", json.dumps(moves))
+    return moves
+
+
+def runs(db) -> list[dict]:
+    return json.loads(db.get_kv("paper_runs") or "[]")
+
+
+async def reset_paper(db, start_cash: float | None = None, currency: str | None = None) -> dict:
+    """Archive this run (kept for comparing runs) and start again with the starting cash."""
+    now = await paper(db)
+    cfg = paper_settings(db)
+    old = journal.paper_run(db)
+    archive = runs(db)
+    archive.append({"run": old, "started": cfg.get("started"), "ended": dt.date.today().isoformat(),
+                    "start_cash": cfg["start_cash"], "currency": cfg["currency"], "final_value": now.get("total_value"),
+                    "return_pct": now.get("total_return_pct"), "trades": now.get("stats", {}).get("trades")})
+    db.set_kv("paper_runs", json.dumps(archive))
+    with db.lock, db.conn:
+        db.conn.execute("UPDATE portfolio_history SET kind=? WHERE kind='paper'", (f"paper#{old}",))
+    db.set_kv("paper_run", str(old + 1))
+    s = json.loads(db.get_kv("paper_settings") or "{}")
+    s["started"] = dt.date.today().isoformat()
+    if start_cash:
+        s["start_cash"] = start_cash
+    if currency:
+        s["currency"] = currency.upper()
+    db.set_kv("paper_settings", json.dumps(s))
+    return await paper(db)
+
+
+def max_drawdown(values: list[float]) -> float | None:
+    peak, worst = None, 0.0
+    for v in values:
+        peak = v if peak is None or v > peak else peak
+        if peak:
+            worst = min(worst, (v / peak - 1) * 100)
+    return round(worst, 2) if values else None
 
 
 async def paper(db) -> dict:
@@ -106,14 +169,18 @@ async def paper(db) -> dict:
     cur = cfg["currency"]
     rates = await fx_rates(db)
     trades = journal.all_trades(db, "paper")
-    cash = cfg["start_cash"]
+    cash = cfg["start_cash"] + sum(m["amount"] for m in cash_moves(db))
     missing_fx = set()
+    fx_paid = 0.0
     for t in trades:
         amt = convert(t["qty"] * t["price"], t.get("currency"), cur, rates)
         fees = convert(t.get("fees") or 0, t.get("currency"), cur, rates) or 0
         if amt is None:
             missing_fx.add(t.get("currency"))
             amt = t["qty"] * t["price"]
+        if cfg["fx_fee"] and (t.get("currency") or "USD").upper() not in (cur, "GBX" if cur == "GBP" else cur):
+            fees += amt * FX_FEE
+            fx_paid += amt * FX_FEE
         cash += -amt - fees if t["side"] == "buy" else amt - fees
     _, open_lots, _ = journal.match_fifo(trades)
     by_ticker: dict[str, dict] = {}
@@ -130,7 +197,10 @@ async def paper(db) -> dict:
         cost = convert(p["cost"], p["currency"], cur, rates) or p["cost"]
         invested_cost += cost
         invested_value += value if value is not None else cost
+        stops = [t for t in trades if t["ticker"] == p["ticker"] and t["side"] == "buy" and (t.get("stop") or t.get("target"))]
         positions.append({
+            "stop": stops[-1].get("stop") if stops else None, "target": stops[-1].get("target") if stops else None,
+            "group_id": next((t.get("group_id") for t in reversed(trades) if t["ticker"] == p["ticker"] and t.get("group_id")), None),
             "ticker": p["ticker"], "quantity": round(p["quantity"], 6), "average_price": avg, "current_price": now,
             "price_currency": p["currency"], "value": round(value, 2) if value is not None else None, "cost": round(cost, 2),
             "profit_loss": round(value - cost, 2) if value is not None else None,
@@ -139,13 +209,22 @@ async def paper(db) -> dict:
     total = cash + invested_value
     record(db, "paper", total, cash, cur)
     positions.sort(key=lambda p: -(p["value"] or 0))
+    closed, _, _ = journal.match_fifo(trades)
+    wins = [c for c in closed if (c.get("return_pct") or 0) > 0]
+    hist = history(db, "paper")
+    moved = sum(m["amount"] for m in cash_moves(db))
+    base = cfg["start_cash"] + moved
     return {
-        "kind": "paper", "currency": cur, "start_cash": cfg["start_cash"],
+        "kind": "paper", "currency": cur, "start_cash": cfg["start_cash"], "cash_added": round(moved, 2),
+        "settings": cfg, "runs": runs(db),
+        "stats": {"trades": len(trades), "closed": len(closed), "wins": len(wins),
+                  "win_rate": round(100 * len(wins) / len(closed)) if closed else None,
+                  "max_drawdown_pct": max_drawdown([h["value"] for h in hist]), "fx_fees": round(fx_paid, 2)},
         "total_value": round(total, 2), "cash": round(cash, 2),
         "invested_cost": round(invested_cost, 2), "invested_value": round(invested_value, 2),
         "unrealized_pl": round(invested_value - invested_cost, 2),
-        "total_return_pct": round((total / cfg["start_cash"] - 1) * 100, 2) if cfg["start_cash"] else None,
-        "positions": positions, "history": history(db, "paper"),
+        "total_return_pct": round((total / base - 1) * 100, 2) if base else None,
+        "positions": positions, "history": hist,
         "note": "Prices converted at the ECB's daily rates." + (f" No rate for {', '.join(sorted(x for x in missing_fx if x))}: used as-is." if missing_fx else ""),
     }
 
@@ -218,6 +297,33 @@ async def real(db) -> dict:
     out = shape_real(db, summary, positions if isinstance(positions, list) else positions.get("items", []))
     db.cache_put("t212_portfolio", out)
     return out
+
+
+async def auto_stop(db) -> list:
+    """Paper positions: sell automatically when the price reaches the stop-loss or target set on the buy."""
+    if not paper_settings(db)["auto_stop"]:
+        return []
+    trades = journal.all_trades(db, "paper")
+    _, open_lots, _ = journal.match_fifo(trades)
+    held: dict[str, float] = {}
+    for lot in open_lots:
+        held[lot["ticker"]] = held.get(lot["ticker"], 0) + lot["qty"]
+    for sym, qty in held.items():
+        buys = [t for t in trades if t["ticker"] == sym and t["side"] == "buy" and (t.get("stop") or t.get("target"))]
+        if not buys or qty <= 0:
+            continue
+        stop, target = buys[-1].get("stop"), buys[-1].get("target")
+        c = await market.chart(db, sym, "2y", max_age=600)
+        price = c["price"] if c else None
+        if not price:
+            continue
+        hit = "stop-loss" if stop and price <= stop else ("target" if target and price >= target else None)
+        if hit:
+            journal.add(db, {"ticker": sym, "side": "sell", "qty": round(qty, 6), "price": price, "currency": buys[-1].get("currency"),
+                             "traded_on": dt.date.today().isoformat(), "kind": "paper", "signal": buys[-1].get("signal"),
+                             "group_id": buys[-1].get("group_id"), "note": f"Sold automatically at the {hit} ({price:.2f})"})
+            log.info("paper auto-%s: %s at %.2f", hit, sym, price)
+    return []
 
 
 async def daily(db) -> list:

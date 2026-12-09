@@ -54,7 +54,7 @@ def track_from_buys(buys: list[dict], series_by_sym: dict[str, list], bench: lis
 
 
 async def insider_track_record(db, owner_cik: str, before: str) -> dict | None:
-    key = f"track:{owner_cik}:{before[:7]}"
+    key = f"track2:{owner_cik}:{before[:7]}"
     hit = db.cache_get(key, 7 * 86400)
     if hit is not None:
         return hit or None
@@ -86,8 +86,9 @@ async def insider_track_record(db, owner_cik: str, before: str) -> dict | None:
         if c and c.get("series"):
             series[sym] = c["series"]
     bench = await market.chart(db, "SPY", "5y", live=False)
-    out = track_from_buys(sorted(buys, key=lambda b: b["date"]), series, bench["series"] if bench else None, before)
-    db.cache_put(key, out or {})
+    out = track_from_buys(sorted(buys, key=lambda b: b["date"]), series, bench["series"] if bench else None, before) or {}
+    out["buy_dates"] = sorted({b["date"] for b in buys})  # for spotting routine (same month every year) buyers
+    db.cache_put(key, out)
     return out
 
 

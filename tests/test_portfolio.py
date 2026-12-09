@@ -32,7 +32,7 @@ def test_paper_portfolio(tmp_path, monkeypatch):
     async def fake_chart(db_, sym, rng="2y", max_age=0, live=True):
         return {"price": 75.0, "series": []}
     monkeypatch.setattr(market, "chart", fake_chart)
-    portfolio.set_paper_settings(db, 1000, "EUR")
+    portfolio.set_paper_settings(db, 1000, "EUR", fx_fee=False)
     p = asyncio.run(portfolio.paper(db))
     # bought $500 = €400; now worth $750 = €600; cash 1000-400 = 600; total 1200
     assert p["cash"] == 600 and p["invested_value"] == 600 and p["total_value"] == 1200 and p["total_return_pct"] == 20

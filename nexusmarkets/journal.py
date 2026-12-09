@@ -52,24 +52,39 @@ def ensure(db) -> None:
         cols = [r[1] for r in db.conn.execute("PRAGMA table_info(trades)").fetchall()]
         if "kind" not in cols:  # older databases: every earlier trade was logged as real
             db.conn.execute("ALTER TABLE trades ADD COLUMN kind TEXT NOT NULL DEFAULT 'real'")
+        for col, decl in (("run", "INTEGER NOT NULL DEFAULT 1"), ("stop", "REAL"), ("target", "REAL"), ("group_id", "INTEGER")):
+            if col not in cols:
+                db.conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {decl}")
+
+
+def paper_run(db) -> int:
+    """Paper trading runs: a reset archives the current run and starts a new one."""
+    try:
+        return int(db.get_kv("paper_run") or 1)
+    except ValueError:
+        return 1
 
 
 def add(db, t: dict) -> int:
+    run = paper_run(db) if (t.get("kind") or "paper") == "paper" else 1  # read before taking the lock
     with db.lock, db.conn:
         cur = db.conn.execute(
-            "INSERT INTO trades(ticker,side,qty,price,currency,fees,traded_on,signal,event_id,note,kind,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO trades(ticker,side,qty,price,currency,fees,traded_on,signal,event_id,note,kind,created_at,run,stop,target,group_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (t["ticker"].upper().strip(), t["side"], t["qty"], t["price"], t.get("currency"), t.get("fees") or 0,
-             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper", time.time()))
+             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper", time.time(),
+             run, t.get("stop"), t.get("target"), t.get("group_id")))
         return cur.lastrowid
 
 
 def update(db, trade_id: int, t: dict) -> bool:
     with db.lock, db.conn:
         cur = db.conn.execute(
-            "UPDATE trades SET ticker=?,side=?,qty=?,price=?,currency=?,fees=?,traded_on=?,signal=?,event_id=?,note=?,kind=? WHERE id=?",
+            "UPDATE trades SET ticker=?,side=?,qty=?,price=?,currency=?,fees=?,traded_on=?,signal=?,event_id=?,note=?,kind=?,"
+            "stop=COALESCE(?,stop),target=COALESCE(?,target) WHERE id=?",
             (t["ticker"].upper().strip(), t["side"], t["qty"], t["price"], t.get("currency"), t.get("fees") or 0,
-             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper", trade_id))
+             t["traded_on"], t.get("signal") or "own", t.get("event_id"), t.get("note"), t.get("kind") or "paper",
+             t.get("stop"), t.get("target"), trade_id))
         return cur.rowcount > 0
 
 
@@ -78,13 +93,20 @@ def delete(db, trade_id: int) -> bool:
         return db.conn.execute("DELETE FROM trades WHERE id=?", (trade_id,)).rowcount > 0
 
 
-def all_trades(db, kind: str | None = None) -> list[dict]:
+def all_trades(db, kind: str | None = None, include_archived: bool = False, group_id: int | None = None) -> list[dict]:
+    """Trades, oldest first. Paper trades from earlier (reset) runs are left out unless include_archived."""
+    q, args = "SELECT * FROM trades WHERE 1=1", []
+    if kind in KINDS:
+        q += " AND kind=?"
+        args.append(kind)
+    if not include_archived:
+        q += " AND (kind='real' OR run=?)"
+        args.append(paper_run(db))
+    if group_id is not None:
+        q += " AND group_id=?"
+        args.append(group_id)
     with db.lock:
-        if kind in KINDS:
-            rows = db.conn.execute("SELECT * FROM trades WHERE kind=? ORDER BY traded_on, id", (kind,)).fetchall()
-        else:
-            rows = db.conn.execute("SELECT * FROM trades ORDER BY traded_on, id").fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in db.conn.execute(q + " ORDER BY traded_on, id", args).fetchall()]
 
 
 # ---- skips: stocks you looked at and decided against ------------------------------------------
