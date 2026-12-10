@@ -160,6 +160,8 @@ async def build(db, day: str | None = None) -> dict:
 
 
 async def _build(db, day: str | None) -> dict:
+    from . import net
+    net.LOW.set(True)  # background work: requests from the app go first
     day = day or dt.date.today().isoformat()
     plans = {st: _candidates(db, st) for st in screen.STYLES}
     total = sum(len(p[0]) for p in plans.values())
