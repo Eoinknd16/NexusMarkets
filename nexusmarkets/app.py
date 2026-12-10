@@ -701,6 +701,8 @@ async def orders_list():
     try:
         open_ = await ordersmod.pending(get_db())
         err = None
+    except ordersmod.OrderError as e:
+        open_, err = [], str(e)
     except Exception as e:
         open_, err = [], _redact(str(e))
     return {"open": open_, "recent": ordersmod.recent(get_db()), "error": err, **ordersmod.status()}

@@ -225,6 +225,7 @@ async def confirm(db, pid: str) -> dict:
         _log_order(db, b, None, "REJECTED", error=msg, done=1)
         raise OrderError(f"Trading 212 didn't accept the order: {msg}")
     oid = _log_order(db, b, r.get("id"), r.get("status") or "NEW")
+    db.cache_put("t212_pending", None)
     db.cache_put("t212_portfolio", {})  # make the next portfolio read fresh
     return {"order_id": oid, "t212_id": r.get("id"), "status": r.get("status"), "ticker": b["ticker"],
             "side": b["side"], "quantity": b["quantity"], "stop_loss": b.get("stop_loss")}
@@ -246,14 +247,30 @@ def recent(db, limit: int = 30) -> list[dict]:
 
 
 async def pending(db) -> list[dict]:
+    """Open orders on Trading 212, including ones placed in the T212 app. T212 allows this call once every
+    5 seconds, so it's cached briefly; if T212 says slow down, the last list is shown."""
     if not settings.t212_key:
         return []
-    r = (await net.get(f"{_base()}/orders", headers=portfolio._t212_headers())).json()
+    hit = db.cache_get("t212_pending", 15)
+    if hit is not None:
+        return hit
+    try:
+        r = (await net.get(f"{_base()}/orders", headers=portfolio._t212_headers())).json()
+    except net.HttpError as e:
+        last = db.cache_get("t212_pending", 3600)
+        if e.status == 429 and last is not None:
+            return last
+        if e.status in (401, 403):
+            raise OrderError("Your Trading 212 key can't read orders. In the T212 app, give the key the 'Orders: read' permission.")
+        raise OrderError(f"Trading 212 didn't return your orders ({e.status}). Try again in a few seconds.")
     items = r if isinstance(r, list) else r.get("items", [])
-    return [{"t212_id": o.get("id"), "ticker": portfolio.t212_symbol(db, o.get("ticker") or ""), "type": o.get("type"),
+    out = [{"t212_id": o.get("id"), "ticker": portfolio.t212_symbol(db, o.get("ticker") or ""), "type": o.get("type"),
              "side": o.get("side") or ("BUY" if (o.get("quantity") or 0) > 0 else "SELL"), "quantity": o.get("quantity"),
              "limit_price": o.get("limitPrice"), "stop_price": o.get("stopPrice"), "status": o.get("status"),
-             "created_at": o.get("createdAt") or o.get("creationTime")} for o in items]
+             "created_at": o.get("createdAt") or o.get("creationTime"), "filled_quantity": o.get("filledQuantity"),
+             "value": o.get("value")} for o in items]
+    db.cache_put("t212_pending", out)
+    return out
 
 
 async def cancel(db, t212_id: int) -> None:
@@ -265,6 +282,7 @@ async def cancel(db, t212_id: int) -> None:
         raise OrderError(f"Couldn't cancel: {e}")
     with db.lock, db.conn:
         db.conn.execute("UPDATE orders SET status='CANCELLED', done=1 WHERE t212_id=? AND done=0", (t212_id,))
+    db.cache_put("t212_pending", None)
 
 
 # ---- follow-up job: fills, journal, stop-losses -------------------------------------------------------

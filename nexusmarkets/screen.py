@@ -400,6 +400,7 @@ async def run(db, force: bool = False) -> list:
     if not forced and (done_today or local < start_time(db, local.date())):
         return []
     db.set_kv("scan_force", "0")
+    net.LOW.set(True)  # this task only: app requests go first
     started = now.timestamp()
     _progress(db, running=True, stage="list", done=0, total=0, cached=0, started_at=started, forced=forced, missing=0)
     syms = {u["symbol"]: dict(u) for u in await us_universe(db)}
