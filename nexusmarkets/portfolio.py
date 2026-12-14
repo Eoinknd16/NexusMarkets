@@ -9,6 +9,7 @@ Both log one value per day so the app can draw a value-over-time chart.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime as dt
 import json
@@ -155,6 +156,43 @@ async def reset_paper(db, start_cash: float | None = None, currency: str | None 
     return await paper(db)
 
 
+PRICE_BUDGET = 12.0  # seconds the paper page waits for fresh prices before using the last known ones
+
+
+def _last_known_price(db, sym: str) -> float | None:
+    """The newest price kept from an earlier look (live quote, then daily history), however old."""
+    live = db.cache_get(f"live:{sym.upper()}", 30 * 86400)
+    if live and live.get("price"):
+        return live["price"]
+    hist = db.cache_get(f"hist:{sym.upper()}", 365 * 86400)
+    series = (hist or {}).get("series") or []
+    return (hist or {}).get("price") or (series[-1][1] if series else None)
+
+
+async def _prices(db, tickers: list[str], budget: float | None = None) -> dict[str, tuple[float | None, bool]]:
+    """Current price of each ticker, looked up side by side. Anything not back within [budget] seconds
+    uses its last known price (marked stale) and keeps loading in the background, so the next look is
+    fresh: one slow or failing stock no longer holds up the whole paper account."""
+    tasks = {t: asyncio.ensure_future(market.chart(db, t, "2y")) for t in tickers}
+    if not tasks:
+        return {}
+    done, pending = await asyncio.wait(tasks.values(), timeout=PRICE_BUDGET if budget is None else budget)
+    for t in pending:  # finish in the background; don't leave errors unread
+        t.add_done_callback(lambda f: f.cancelled() or f.exception())
+    out = {}
+    for sym, task in tasks.items():
+        c = None
+        if task in done and not task.cancelled() and task.exception() is None:
+            c = task.result()
+        if c and c.get("price"):
+            out[sym] = (c["price"], False)
+        else:
+            if task in done and not task.cancelled() and task.exception() is not None:
+                log.info("paper price %s: %r", sym, task.exception())
+            out[sym] = (_last_known_price(db, sym), True)
+    return out
+
+
 def max_drawdown(values: list[float]) -> float | None:
     peak, worst = None, 0.0
     for v in values:
@@ -189,9 +227,10 @@ async def paper(db) -> dict:
         p["quantity"] += lot["qty"]
         p["cost"] += lot["qty"] * lot["price"]
     positions, invested_value, invested_cost = [], 0.0, 0.0
+    prices = await _prices(db, list(by_ticker))
+    stale = sorted(t for t, (price, old) in prices.items() if old)
     for p in by_ticker.values():
-        c = await market.chart(db, p["ticker"], "2y")
-        now = c["price"] if c else None
+        now, old = prices.get(p["ticker"], (None, True))
         avg = p["cost"] / p["quantity"] if p["quantity"] else None
         value = convert(p["quantity"] * now, p["currency"], cur, rates) if now else None
         cost = convert(p["cost"], p["currency"], cur, rates) or p["cost"]
@@ -202,7 +241,7 @@ async def paper(db) -> dict:
             "stop": stops[-1].get("stop") if stops else None, "target": stops[-1].get("target") if stops else None,
             "group_id": next((t.get("group_id") for t in reversed(trades) if t["ticker"] == p["ticker"] and t.get("group_id")), None),
             "ticker": p["ticker"], "quantity": round(p["quantity"], 6), "average_price": avg, "current_price": now,
-            "price_currency": p["currency"], "value": round(value, 2) if value is not None else None, "cost": round(cost, 2),
+            "price_currency": p["currency"], "price_stale": old, "value": round(value, 2) if value is not None else None, "cost": round(cost, 2),
             "profit_loss": round(value - cost, 2) if value is not None else None,
             "profit_loss_pct": round((value / cost - 1) * 100, 2) if (value is not None and cost) else None,
         })
@@ -225,7 +264,8 @@ async def paper(db) -> dict:
         "unrealized_pl": round(invested_value - invested_cost, 2),
         "total_return_pct": round((total / base - 1) * 100, 2) if base else None,
         "positions": positions, "history": hist,
-        "note": "Prices converted at the ECB's daily rates." + (f" No rate for {', '.join(sorted(x for x in missing_fx if x))}: used as-is." if missing_fx else ""),
+        "note": "Prices converted at the ECB's daily rates." + (f" No rate for {', '.join(sorted(x for x in missing_fx if x))}: used as-is." if missing_fx else "")
+                + (f" Last known price for {', '.join(stale)} (still loading)." if stale else ""),
     }
 
 

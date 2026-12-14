@@ -51,3 +51,36 @@ def test_real_shape(tmp_path):
     out = portfolio.shape_real(db, summary, positions)
     assert [p["ticker"] for p in out["positions"]] == ["AAPL", "ABTC"]  # legacy T212 id mapped, sorted by value
     assert out["total_value"] == 1500 and out["unrealized_pl"] == 200 and out["history"][-1]["value"] == 1500
+
+
+def test_paper_does_not_wait_for_a_slow_stock(tmp_path, monkeypatch):
+    db = Db(str(tmp_path / "s.db"))
+    journal.ensure(db)
+    portfolio.ensure(db)
+    db.cache_put("ecb_rates", portfolio.parse_ecb(ECB_XML))
+    d = (TODAY - dt.timedelta(days=5)).isoformat()
+    for t in ("FAST", "SLOW", "BROKE"):
+        journal.add(db, {"ticker": t, "side": "buy", "qty": 1, "price": 10, "currency": "EUR", "traded_on": d, "kind": "paper"})
+    db.cache_put("live:SLOW", {"price": 12.0})  # last known price from an earlier look
+
+    async def fake_chart(db_, sym, rng="2y", max_age=0, live=True):
+        if sym == "SLOW":
+            await asyncio.sleep(5)
+        if sym == "BROKE":
+            raise RuntimeError("source down")
+        return {"price": 11.0, "series": []}
+    monkeypatch.setattr(market, "chart", fake_chart)
+    monkeypatch.setattr(portfolio, "PRICE_BUDGET", 0.3)
+    portfolio.set_paper_settings(db, 1000, "EUR", fx_fee=False)
+
+    async def run():
+        start = asyncio.get_running_loop().time()
+        p = await portfolio.paper(db)
+        return p, asyncio.get_running_loop().time() - start
+    p, took = asyncio.run(run())
+    assert took < 2
+    pos = {x["ticker"]: x for x in p["positions"]}
+    assert pos["FAST"]["current_price"] == 11.0 and not pos["FAST"]["price_stale"]
+    assert pos["SLOW"]["current_price"] == 12.0 and pos["SLOW"]["price_stale"]
+    assert pos["BROKE"]["current_price"] is None and pos["BROKE"]["value"] is None and pos["BROKE"]["cost"] == 10
+    assert "SLOW" in p["note"] and p["total_value"] == round(1000 - 30 + 11 + 12 + 10, 2)
