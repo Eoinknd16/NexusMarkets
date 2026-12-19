@@ -189,6 +189,23 @@ def match_fifo(trades: list[dict]) -> tuple[list[dict], list[dict], list[str]]:
     return closed, open_lots, warnings
 
 
+def open_by_ticker(trades: list[dict]) -> dict[str, list[dict]]:
+    """Open lots grouped by ticker (pass trades of one kind)."""
+    out: dict[str, list[dict]] = {}
+    for lot in match_fifo(trades)[1]:
+        out.setdefault(lot["ticker"], []).append(lot)
+    return out
+
+
+def open_levels(trades: list[dict], lots: list[dict]) -> dict:
+    """The stop and target of an open position: from its newest buy that set either. Buys that have already
+    been sold don't count, so an old trade's stop can't apply to a new one."""
+    ids = {lot["trade_id"] for lot in lots}
+    buys = [t for t in trades if t["id"] in ids and (t.get("stop") or t.get("target"))]
+    last = max(buys, key=lambda t: (t["traded_on"], t["id"]), default={})
+    return {"stop": last.get("stop"), "target": last.get("target"), "buy": last or None}
+
+
 def _days(a: str, b: str) -> int:
     try:
         return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days

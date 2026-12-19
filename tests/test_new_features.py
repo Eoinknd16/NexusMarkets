@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from nexusmarkets import extras, groups, journal, picks, portfolio, risk, scorecard
+from nexusmarkets import exits, extras, groups, journal, picks, portfolio, risk, scorecard
 from nexusmarkets.db import Db
 from nexusmarkets.scoring import Score
 from nexusmarkets.sources import market
@@ -22,7 +22,7 @@ def series(days, start, step):
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     d = Db(str(tmp_path / "n.db"))
-    for m in (journal, portfolio, picks, groups, scorecard):
+    for m in (journal, portfolio, picks, groups, scorecard, exits):
         m.ensure(d)
     d.cache_put("ecb_rates", RATES)
     prices = {"AAA": 100.0, "BBB": 50.0, "SPY": 500.0}

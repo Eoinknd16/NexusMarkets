@@ -236,9 +236,9 @@ async def paper(db) -> dict:
         cost = convert(p["cost"], p["currency"], cur, rates) or p["cost"]
         invested_cost += cost
         invested_value += value if value is not None else cost
-        stops = [t for t in trades if t["ticker"] == p["ticker"] and t["side"] == "buy" and (t.get("stop") or t.get("target"))]
+        lv = journal.open_levels(trades, [l for l in open_lots if l["ticker"] == p["ticker"]])
         positions.append({
-            "stop": stops[-1].get("stop") if stops else None, "target": stops[-1].get("target") if stops else None,
+            "stop": lv["stop"], "target": lv["target"],
             "group_id": next((t.get("group_id") for t in reversed(trades) if t["ticker"] == p["ticker"] and t.get("group_id")), None),
             "ticker": p["ticker"], "quantity": round(p["quantity"], 6), "average_price": avg, "current_price": now,
             "price_currency": p["currency"], "price_stale": old, "value": round(value, 2) if value is not None else None, "cost": round(cost, 2),
@@ -297,7 +297,7 @@ def shape_real(db, summary: dict, positions: list[dict]) -> dict:
         rows.append({
             "ticker": t212_symbol(db, ins.get("ticker") or ""), "t212_ticker": ins.get("ticker"), "name": ins.get("name"),
             "quantity": p.get("quantity"), "average_price": p.get("averagePricePaid"), "current_price": p.get("currentPrice"),
-            "price_currency": ins.get("currency"), "value": val, "cost": cost,
+            "price_currency": ins.get("currency"), "value": val, "cost": cost, "opened": (p.get("createdAt") or "")[:10] or None,
             "profit_loss": w.get("unrealizedProfitLoss"), "fx_impact": w.get("fxImpact"),
             "profit_loss_pct": round((val / cost - 1) * 100, 2) if (val is not None and cost) else None,
         })
@@ -344,24 +344,24 @@ async def auto_stop(db) -> list:
     if not paper_settings(db)["auto_stop"]:
         return []
     trades = journal.all_trades(db, "paper")
-    _, open_lots, _ = journal.match_fifo(trades)
-    held: dict[str, float] = {}
-    for lot in open_lots:
-        held[lot["ticker"]] = held.get(lot["ticker"], 0) + lot["qty"]
-    for sym, qty in held.items():
-        buys = [t for t in trades if t["ticker"] == sym and t["side"] == "buy" and (t.get("stop") or t.get("target"))]
-        if not buys or qty <= 0:
+    from . import exits
+    for sym, lots in journal.open_by_ticker(trades).items():
+        qty = sum(lot["qty"] for lot in lots)
+        lv = journal.open_levels(trades, lots)
+        buy, stop, target = lv["buy"], lv["stop"], lv["target"]
+        if not buy or qty <= 0:
             continue
-        stop, target = buys[-1].get("stop"), buys[-1].get("target")
         c = await market.chart(db, sym, "2y", max_age=600)
         price = c["price"] if c else None
         if not price:
             continue
         hit = "stop-loss" if stop and price <= stop else ("target" if target and price >= target else None)
         if hit:
-            journal.add(db, {"ticker": sym, "side": "sell", "qty": round(qty, 6), "price": price, "currency": buys[-1].get("currency"),
-                             "traded_on": dt.date.today().isoformat(), "kind": "paper", "signal": buys[-1].get("signal"),
-                             "group_id": buys[-1].get("group_id"), "note": f"Sold automatically at the {hit} ({price:.2f})"})
+            journal.add(db, {"ticker": sym, "side": "sell", "qty": round(qty, 6), "price": price, "currency": buy.get("currency"),
+                             "traded_on": dt.date.today().isoformat(), "kind": "paper", "signal": buy.get("signal"),
+                             "group_id": buy.get("group_id"), "note": f"Sold automatically at the {hit} ({price:.2f})"})
+            ret = (price / (sum(lot["qty"] * lot["price"] for lot in lots) / qty) - 1) * 100
+            exits.alert(db, "paper", sym, "sold", f"Sold: {sym} (paper), {ret:+.1f}%", f"Sold automatically at the {hit}, {price:.2f}.", price)
             log.info("paper auto-%s: %s at %.2f", hit, sym, price)
     return []
 

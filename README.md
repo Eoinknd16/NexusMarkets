@@ -15,7 +15,9 @@ Every item gets an **interest score** (0-100) built from plain facts: trade size
 
 **Trade journal:** you log your own T212 trades from Nexus. The server matches buys and sells (first in, first out), tracks each position against the S&P 500 over the same days, and breaks your results down by which kind of signal prompted the trade. It also measures how every signal did 30 and 90 days after it was disclosed, whether you traded it or not, so you can see which sources are worth following.
 
-Nothing here connects to your Trading 212 account or can place a trade.
+**When to sell:** every 15 minutes, each stock you hold (paper and Trading 212) is checked against the plan for its kind of trade: stop and target, giving back profit after a good run, time limit, serious filings, trend, falling score and results dates. The result is Hold, Getting close, Take profit or Time to sell, with every reason listed, and Nexus notifies you when one changes. The rules are in `nexusmarkets/exits.py`. Insider selling only counts if `INSIDER_INCLUDE_SALES=true`. It never sells anything itself, and alerts can arrive late, so it doesn't replace a stop-loss order.
+
+Orders are only placed on Trading 212 if you switch trading on (`TRADING_ENABLED`) and confirm each one on your phone.
 
 ---
 

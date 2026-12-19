@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import company as companymod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, orders as ordersmod, groups as groupsmod, risk as riskmod, scorecard as scorecardmod, net, review as reviewmod, scoring, signals
+from . import company as companymod, exits as exitsmod, enrich as enrichmod, journal, picks as picksmod, screen as screenmod, watch as watchmod, portfolio as portfoliomod, orders as ordersmod, groups as groupsmod, risk as riskmod, scorecard as scorecardmod, net, review as reviewmod, scoring, signals
 from .config import settings
 from .db import Db
 from .sources import congress, funds, insiders, market, t212, trump
@@ -84,6 +84,7 @@ async def lifespan(app: FastAPI):
     ordersmod.ensure(db)
     groupsmod.ensure(db)
     scorecardmod.ensure(db)
+    exitsmod.ensure(db)
     if not settings.api_token:
         log.warning("API_TOKEN is empty: anyone who can reach this server can read it. Set one in .env.")
     tasks = []
@@ -104,6 +105,7 @@ async def lifespan(app: FastAPI):
     tasks.append(loop("picks", picksmod.daily_job, 10, 6 * 60))
     tasks.append(loop("orders", ordersmod.follow, 2, 90))
     tasks.append(loop("paper_autostop", portfoliomod.auto_stop, 15, 5 * 60))
+    tasks.append(loop("exits", exitsmod.run, 15, 6 * 60))
     tasks.append(loop("autotune", scorecardmod.tune, 360, 20 * 60))
     running = [asyncio.create_task(t) for t in tasks]
     yield
@@ -580,6 +582,43 @@ async def watch_remove(ticker: str):
 @app.get("/api/watchlist/alerts", dependencies=[Depends(auth)])
 async def watch_alerts(since: float = 0):
     return {"alerts": watchmod.alerts_since(get_db(), since), "now": time.time()}
+
+
+# ---- when to sell ---------------------------------------------------------------------------
+
+@app.get("/api/exits", dependencies=[Depends(auth)])
+async def exits_get():
+    return await exitsmod.check(get_db())
+
+
+@app.get("/api/exits/alerts", dependencies=[Depends(auth)])
+async def exits_alerts(since: float = 0):
+    return {"alerts": exitsmod.alerts_since(get_db(), since), "now": time.time()}
+
+
+class ExitPlanIn(BaseModel):
+    """Only the fields sent are changed. stop/target: a price, 0 for none, null for automatic."""
+    style: Literal["spec", "swing", "growth", "quality"] | None = None
+    stop: float | None = Field(default=None, ge=0)
+    target: float | None = Field(default=None, ge=0)
+
+
+@app.put("/api/exits/{kind}/{ticker}", dependencies=[Depends(auth)])
+async def exits_plan(kind: Literal["paper", "real"], ticker: str, p: ExitPlanIn):
+    try:
+        await exitsmod.set_plan(get_db(), kind, ticker, p.model_dump(exclude_unset=True))
+    except exitsmod.ExitError as e:
+        raise HTTPException(400, str(e))
+    return await exitsmod.check(get_db())
+
+
+@app.post("/api/exits/{kind}/{ticker}/keep", dependencies=[Depends(auth)])
+async def exits_keep(kind: Literal["paper", "real"], ticker: str):
+    try:
+        await exitsmod.keep(get_db(), kind, ticker)
+    except exitsmod.ExitError as e:
+        raise HTTPException(400, str(e))
+    return await exitsmod.check(get_db())
 
 
 @app.get("/api/screen", dependencies=[Depends(auth)])
