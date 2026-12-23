@@ -167,3 +167,29 @@ def test_spec_style_scores_jumpy_small_caps():
     ok, _ = picks.passes({"score": 80}, {"quote": {"price": 1.2}, "market_cap": 8e7}, 60, "spec")
     bad, why = picks.passes({"score": 80}, {"quote": {"price": 300}, "market_cap": 5e11}, 60, "spec")
     assert ok and not bad and "too big" in why
+
+
+def test_track_record_never_waits(tmp_path, monkeypatch):
+    import asyncio as aio
+    import json as js
+    from nexusmarkets import app as appmod, picks as pm
+    from nexusmarkets.db import Db
+    d = Db(str(tmp_path / "t.db"))
+    pm.ensure(d)
+    calls = []
+
+    async def slow(db_):
+        calls.append(1)
+        await aio.sleep(0.2)
+        return {"history": [], "judged": 3, "beat_spy": 2}
+    monkeypatch.setattr(pm, "history", slow)
+    monkeypatch.setattr(appmod, "_track_task", None)
+
+    async def run():
+        first = appmod.picks_track(d)
+        again = appmod.picks_track(d)  # still working: no second lookup
+        await aio.sleep(0.4)
+        return first, again, appmod.picks_track(d)
+    first, again, done = aio.run(run())
+    assert first["pending"] and again["pending"] and len(calls) == 1
+    assert done["judged"] == 3 and js.loads(d.get_kv("picks_track_json"))["beat_spy"] == 2

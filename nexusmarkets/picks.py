@@ -309,9 +309,20 @@ async def history(db, days: int = 120) -> dict:
     with db.lock:
         rows = [dict(r) for r in db.conn.execute("SELECT * FROM picks WHERE day >= ? ORDER BY day DESC, rank", (since,)).fetchall()]
     bench = await market.chart(db, "SPY", "2y", live=False)
+    # Each stock's prices once (a stock picked on many days was looked up again every time), a few side by side.
+    gate = asyncio.Semaphore(4)
+
+    async def one(sym):
+        async with gate:
+            try:
+                return sym, await market.chart(db, sym, "2y", live=False)
+            except Exception as e:
+                log.info("picks history %s: %r", sym, e)
+                return sym, None
+    charts = dict(await asyncio.gather(*(one(s) for s in {r["ticker"] for r in rows})))
     out = []
     for r in rows:
-        c = await market.chart(db, r["ticker"], "2y", live=False)
+        c = charts.get(r["ticker"])
         start = market.close_on(c["series"], r["day"]) if c else None
         now = c["price"] if c else None
         ret = (now / start - 1) * 100 if (now and start) else None

@@ -247,8 +247,29 @@ async def picks(track: bool = True):
     d = get_db()
     today = picksmod.view(d) if d.get_kv("picks_all") else json.loads(d.get_kv("picks_today") or '{"day": null, "picks": [], "pending": true}')
     out = {"today": today, "settings": picks_settings_now(), "progress": picksmod.progress(d)}
-    out["track"] = await memo("picks_track", 1800, lambda: picksmod.history(d)) if track else None
+    out["track"] = picks_track(d) if track else None
     return out
+
+
+_track_task: asyncio.Task | None = None
+
+
+def picks_track(d) -> dict:
+    """How past picks did. Looking up every past pick's price takes a while, so this never waits for it:
+    it returns the last result straight away and works out a new one in the background when it's 30+ minutes old."""
+    global _track_task
+    last = json.loads(d.get_kv("picks_track_json") or "{}")
+    if time.time() - last.get("at", 0) > 1800 and not (_track_task and not _track_task.done()):
+        async def refresh():
+            from . import net as net_
+            net_.LOW.set(True)
+            try:
+                t = await picksmod.history(d)
+                d.set_kv("picks_track_json", json.dumps({**t, "at": time.time()}))
+            except Exception:
+                log.exception("picks track record")
+        _track_task = asyncio.create_task(refresh())
+    return last or {"history": [], "judged": 0, "beat_spy": 0, "pending": True}
 
 
 @app.get("/api/picks/progress", dependencies=[Depends(auth)])
